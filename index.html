@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta name="theme-color" content="#101820" />
   <title>Don Zoilo | Operaciones</title>
-  <link rel="stylesheet" href="styles.css?v=35.3.87" />
+  <link rel="stylesheet" href="styles.css?v=35.3.88" />
 </head>
 <body>
   <header class="topbar">
     <div>
       <div class="brand">DON ZOILO</div>
-      <div class="subtitle">Control de operaciones · Versión 35.3.87 · Cuentas Corrientes · Estadísticas y vencimientos</div>
+      <div class="subtitle">Control de operaciones · Versión 35.3.88 · Cuentas Corrientes · Estadísticas y vencimientos</div>
     </div>
     <button id="installBtn" class="secondary hidden">Instalar app</button>
   </header>
@@ -45,7 +45,7 @@
       <button class="tab" data-view="accounts">Cuentas corrientes</button>
       <button class="tab" data-view="suppliers">Proveedores</button>
       <button class="tab" data-view="prices">Precios</button>
-      <button class="tab" data-view="costCenter">🧮 Centro de costos</button>
+      <button class="tab" data-view="costCenter">🧮 Formación de precios</button>
       <button class="tab" data-view="stock">📦 Stock</button>
     </nav>
 
@@ -940,86 +940,7 @@
 
 
     <section id="costCenter" class="view">
-      <div class="panel cost-center-panel">
-        <div class="panel-head">
-          <div>
-            <h2>🧮 Centro de costos</h2>
-            <p class="muted small">Calculá un precio sugerido sin modificar la lista de precios, pedidos ni estadísticas. Por defecto: IVA 10,5%, IIBB 3% y margen 12%.</p>
-          </div>
-          <button type="button" id="clearCostCenter" class="secondary">Limpiar calculadora</button>
-        </div>
-
-        <div class="cost-defaults">
-          <label>IVA %
-            <input id="costDefaultVat" type="number" min="0" step="0.1" value="10.5">
-          </label>
-          <label>IIBB %
-            <input id="costDefaultIibb" type="number" min="0" step="0.1" value="3">
-          </label>
-          <label>Margen predeterminado %
-            <input id="costDefaultMargin" type="number" min="0" step="0.1" value="12">
-          </label>
-        </div>
-
-        <form id="costCenterForm" class="cost-form">
-          <label>Producto
-            <input id="costProduct" list="costProductList" placeholder="Ej.: Paleta" autocomplete="off" required>
-            <datalist id="costProductList"></datalist>
-          </label>
-          <label>Costo de compra
-            <input id="costPurchase" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0" required>
-          </label>
-          <label>El costo ingresado
-            <select id="costVatMode">
-              <option value="without" selected>Es SIN IVA</option>
-              <option value="included">Ya incluye IVA</option>
-            </select>
-          </label>
-          <label>Rubro
-            <select id="costCategory">
-              <option value="Vacunos">Vacunos</option>
-              <option value="Pollos">Pollos</option>
-              <option value="Cerdo">Cerdo</option>
-              <option value="Achuras">Achuras</option>
-              <option value="Embutidos">Embutidos</option>
-              <option value="Granja">Granja</option>
-              <option value="Preparados">Preparados</option>
-              <option value="Otros">Otros</option>
-            </select>
-          </label>
-          <label>Margen %
-            <input id="costMargin" type="number" min="0" step="0.1" value="12" required>
-          </label>
-          <button type="submit" class="primary">Calcular y guardar</button>
-        </form>
-
-        <div id="costResult" class="cost-result hidden"></div>
-
-        <div class="panel-head cost-history-head">
-          <div><h3>Productos calculados</h3><p class="muted small">Se guardan en este dispositivo como referencia. También podés comparar y editar acá mismo el precio vigente de la Lista de precios.</p></div>
-          <div class="cost-history-controls">
-            <input id="costSearch" type="search" placeholder="Buscar producto">
-            <select id="costCategoryFilter" aria-label="Filtrar por rubro">
-              <option value="">Todos los rubros</option>
-              <option value="Vacunos">Vacunos</option>
-              <option value="Pollos">Pollos</option>
-              <option value="Cerdo">Cerdo</option>
-              <option value="Achuras">Achuras</option>
-              <option value="Embutidos">Embutidos</option>
-              <option value="Granja">Granja</option>
-              <option value="Preparados">Preparados</option>
-              <option value="Otros">Otros</option>
-            </select>
-            <select id="costSort" aria-label="Ordenar productos">
-              <option value="name_asc">Producto A → Z</option>
-              <option value="name_desc">Producto Z → A</option>
-              <option value="price_asc">Precio sugerido: menor → mayor</option>
-              <option value="price_desc">Precio sugerido: mayor → menor</option>
-            </select>
-          </div>
-        </div>
-        <div id="costCenterList" class="cost-center-list"></div>
-      </div>
+      <div class="panel"><h2>Formación de precios</h2><p class="muted">Costos privados, proveedores, impuestos y rentabilidad. Los precios se publican en la lista de gestión únicamente con tu aprobación.</p><iframe id="dzPricingFrame" title="Formación de precios" data-src="formacion-precios.html?v=35.3.88" style="width:100%;height:82vh;min-height:540px;border:1px solid #d5dbe1;border-radius:8px;background:#fff" loading="lazy"></iframe></div>
     </section>
 
     <section id="prices" class="view">
@@ -1068,12 +989,7 @@
         <div id="priceList" class="price-list"></div>
 
         <div class="price-print-settings">
-          <label>Tamaño de texto
-            <select id="priceDensity">
-              <option value="large" selected>Grande</option>
-              <option value="medium">Mediano</option>
-            </select>
-          </label>
+          <p class="muted small">Tamaño automático para aprovechar toda la hoja A4.</p>
           <label>Título
             <input id="pricePrintTitle" value="LISTA DE PRECIOS">
           </label>
@@ -1085,38 +1001,7 @@
           </label>
         </div>
 
-        <div id="pricePrintSheet" class="price-print-sheet">
-          <img class="price-watermark" src="don-zoilo-watermark.png" alt="" aria-hidden="true">
-          <header class="price-print-header">
-            <div class="price-brand">
-              <div class="price-brand-name">DON ZOILO</div>
-              <div class="price-brand-sub">CARNES · CALIDAD · SERVICIO</div>
-            </div>
-            <div class="price-print-title-wrap">
-              <h1 id="priceSheetTitle">LISTA DE PRECIOS</h1>
-              <div>CORTES SELECCIONADOS</div>
-            </div>
-            <div class="price-contact">
-              <strong>PEDIDOS POR WHATSAPP</strong>
-              <span id="priceSheetPhone">11 3039 0331</span>
-              <small>ENTREGAS EN CABA Y GBA OESTE</small>
-            </div>
-          </header>
-
-          <div id="priceSheetGrid" class="price-sheet-grid"></div>
-
-          <footer class="price-print-footer">
-            <div class="price-footer-contact">
-              <span>◉ 11 3039 0331</span>
-              <span>◎ carnesdonzoilo.com.ar</span>
-              <span>▣ Entrega en CABA y GBA</span>
-              <span id="priceUpdatedDate">▦ Actualizado: —</span>
-            </div>
-            <strong>LOS PRECIOS INCLUYEN I.V.A. · SUJETOS A VARIACIÓN SIN PREVIO AVISO</strong>
-            <span id="priceSheetDate"></span>
-            <small>CARNES DON ZOILO · CASTELAR, BUENOS AIRES · WWW.CARNESDONZOILO.COM.AR</small>
-          </footer>
-        </div>
+        <div id="pricePrintSheet" class="dz-a4-preview" style="overflow:auto"></div>
       </div>
     </section>
 
@@ -1336,14 +1221,15 @@
   </template>
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="cloud-config.js?v=35.3.87"></script>
-  <script src="app.js?v=35.3.87"></script>
+  <script src="cloud-config.js?v=35.3.88"></script>
+  <script src="lista-a4.js?v=35.3.88"></script>
+  <script src="app.js?v=35.3.88"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-  <script src="stock.js?v=35.3.87"></script>
-  <script src="stock-ocr.js?v=35.3.87"></script>
-  <script src="caja-activos.js?v=35.3.87"></script>
-  <script src="balance-diario.js?v=35.3.87"></script>
-  <script src="vencimientos.js?v=35.3.87"></script>
-  <script src="estadisticas.js?v=35.3.87"></script>
+  <script src="stock.js?v=35.3.88"></script>
+  <script src="stock-ocr.js?v=35.3.88"></script>
+  <script src="caja-activos.js?v=35.3.88"></script>
+  <script src="balance-diario.js?v=35.3.88"></script>
+  <script src="vencimientos.js?v=35.3.88"></script>
+  <script src="estadisticas.js?v=35.3.88"></script>
 </body>
 </html>

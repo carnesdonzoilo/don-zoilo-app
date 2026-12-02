@@ -3768,219 +3768,36 @@ function renderBalances(){
 }
 
 
-// V35.3.61 — Centro de costos: comparación y edición del precio vigente de la Lista de precios.
-const COST_CENTER_STORAGE_KEY = "don_zoilo_cost_center_v1";
-const COST_CENTER_SETTINGS_KEY = "don_zoilo_cost_center_settings_v1";
-
-function costCenterSettings(){
-  try{
-    const saved=JSON.parse(localStorage.getItem(COST_CENTER_SETTINGS_KEY)||"{}");
-    return {
-      vat:Number.isFinite(Number(saved.vat))?Number(saved.vat):10.5,
-      iibb:Number.isFinite(Number(saved.iibb))?Number(saved.iibb):3,
-      margin:Number.isFinite(Number(saved.margin))?Number(saved.margin):12
-    };
-  }catch(_){ return {vat:10.5,iibb:3,margin:12}; }
-}
-function costCenterRows(){
-  try{
-    const rows=JSON.parse(localStorage.getItem(COST_CENTER_STORAGE_KEY)||"[]");
-    return Array.isArray(rows)?rows:[];
-  }catch(_){ return []; }
-}
-function saveCostCenterRows(rows){ localStorage.setItem(COST_CENTER_STORAGE_KEY,JSON.stringify(rows||[])); }
-function saveCostCenterSettings(settings){ localStorage.setItem(COST_CENTER_SETTINGS_KEY,JSON.stringify(settings)); }
-
-function calculateCostCenter(purchase,vatMode,vatPct,iibbPct,marginPct){
-  const input=Math.max(0,Number(purchase||0));
-  const vatRate=Math.max(0,Number(vatPct||0))/100;
-  const iibbRate=Math.max(0,Number(iibbPct||0))/100;
-  const marginRate=Math.max(0,Number(marginPct||0))/100;
-  // Si el costo ya incluye IVA no se vuelve a agregar. IIBB se calcula sobre el costo ingresado.
-  const vatAmount=vatMode==="included"?0:input*vatRate;
-  const iibbAmount=input*iibbRate;
-  const totalCost=input+vatAmount+iibbAmount;
-  const marginAmount=totalCost*marginRate;
-  const suggested=totalCost+marginAmount;
-  return {input,vatAmount,iibbAmount,totalCost,marginAmount,suggested};
-}
-
-function fillCostProductList(){
-  const list=$("costProductList"); if(!list) return;
-  const names=new Set();
-  try{ Object.values(PRICE_CATALOG||{}).forEach(items=>items.forEach(([name])=>names.add(String(name)))); }catch(_){ }
-  Object.values(productCatalogMeta||{}).forEach(meta=>{ if(meta?.name) names.add(String(meta.name)); });
-  list.innerHTML=[...names].sort((a,b)=>a.localeCompare(b,"es")).map(name=>`<option value="${escapeHtml(name)}"></option>`).join("");
-}
-
-function inferCostCategory(product){
-  const target=String(product||"").trim().toLocaleLowerCase("es");
-  if(!target) return "Otros";
-  try{
-    for(const [category,items] of Object.entries(PRICE_CATALOG||{})){
-      if((items||[]).some(([name])=>String(name||"").trim().toLocaleLowerCase("es")===target)) return category;
+// V35.3.88 — módulo aislado; los datos históricos del Centro de costos quedan intactos.
+function renderCostCenter(){}
+const pricingFrame=$('dzPricingFrame');
+document.querySelector('.tab[data-view="costCenter"]')?.addEventListener('click',()=>{if(pricingFrame&&!pricingFrame.getAttribute('src')) pricingFrame.src=pricingFrame.dataset.src;});
+// Solo se exponen precios comerciales, nunca costos, movimientos o saldos.
+window.DZPriceBridge={
+  async catalog(){
+    if(!supabaseClient) throw Error('La gestión no está conectada a Supabase.');
+    const rows=await fetchAllCloudRows('product_prices','product_key,product_name,last_price,category,is_catalog',[{column:'product_key',ascending:true}]);
+    return rows.map(r=>({key:r.product_key,name:r.product_name,category:r.category||'Sin categoría',value:Number(r.last_price),visible:r.is_catalog!==false}));
+  },
+  key(name){return productKey(name)},
+  async publish(row){
+    if(!supabaseClient)throw Error('La gestión no está conectada a Supabase.');
+    if(!row||!Number.isFinite(row.price)||row.price<=0)throw Error('Precio inválido.');
+    let payload;
+    if(row.target){
+      const t=row.target;
+      const {data,error}=await supabaseClient.from('product_prices').update({last_price:row.price,updated_at:new Date().toISOString()}).eq('product_key',t.key).eq('last_price',t.value).select('product_key,product_name,last_price,category,is_catalog').maybeSingle();
+      if(error)throw error;if(!data)throw Error('El precio vigente cambió o no existe. Volvé a consultar.');payload=data;
+    }else{
+      const name=normalizeProductName(row.name),key=productKey(name);
+      if(!name||!key)throw Error('Producto inválido.');
+      const {data,error}=await supabaseClient.from('product_prices').insert({product_key:key,product_name:name,last_price:row.price,category:row.category,is_catalog:true,updated_at:new Date().toISOString()}).select('product_key,product_name,last_price,category,is_catalog').single();
+      if(error)throw error;payload=data;
     }
-  }catch(_){ }
-  try{
-    for(const meta of Object.values(productCatalogMeta||{})){
-      if(String(meta?.name||"").trim().toLocaleLowerCase("es")===target && meta?.category) return String(meta.category);
-    }
-  }catch(_){ }
-  return "Otros";
-}
-
-function normalizedCostCategory(row){
-  return String(row?.category||inferCostCategory(row?.product)||"Otros");
-}
-
-function costListPriceEntry(product){
-  const directKey=productKey(product);
-  if(directKey && Object.prototype.hasOwnProperty.call(productPrices,directKey)){
-    return {key:directKey,value:Number(productPrices[directKey]||0),meta:productCatalogMeta[directKey]||{}};
-  }
-  const target=normalizeProductKey(product);
-  const matchedKey=Object.keys(productPrices||{}).find(key=>{
-    const metaName=productCatalogMeta[key]?.name||key;
-    return normalizeProductKey(key)===target || normalizeProductKey(metaName)===target;
-  });
-  if(!matchedKey) return null;
-  return {key:matchedKey,value:Number(productPrices[matchedKey]||0),meta:productCatalogMeta[matchedKey]||{}};
-}
-
-function renderCostResult(row){
-  const box=$("costResult"); if(!box) return;
-  if(!row){ box.classList.add("hidden"); box.innerHTML=""; return; }
-  box.classList.remove("hidden");
-  box.innerHTML=`
-    <div class="cost-result-title"><strong>${escapeHtml(row.product||"Producto")}</strong><span>Precio sugerido <b>${money(row.suggested)}</b></span></div>
-    <div class="cost-result-grid">
-      <div><span>Costo ingresado</span><strong>${money(row.purchase)}</strong></div>
-      <div><span>IVA ${Number(row.vatPct||0).toLocaleString("es-AR")}%${row.vatMode==="included"?" (incluido)":""}</span><strong>${row.vatMode==="included"?"Ya incluido":money(row.vatAmount)}</strong></div>
-      <div><span>IIBB ${Number(row.iibbPct||0).toLocaleString("es-AR")}%</span><strong>${money(row.iibbAmount)}</strong></div>
-      <div><span>Costo total</span><strong>${money(row.totalCost)}</strong></div>
-      <div><span>Margen ${Number(row.marginPct||0).toLocaleString("es-AR")}%</span><strong>${money(row.marginAmount)}</strong></div>
-      <div class="highlight"><span>Precio de venta sugerido</span><strong>${money(row.suggested)}</strong></div>
-    </div>`;
-}
-
-function renderCostCenter(){
-  if(!$("costCenter")) return;
-  fillCostProductList();
-  const settings=costCenterSettings();
-  if($("costDefaultVat") && document.activeElement!==$("costDefaultVat")) $("costDefaultVat").value=settings.vat;
-  if($("costDefaultIibb") && document.activeElement!==$("costDefaultIibb")) $("costDefaultIibb").value=settings.iibb;
-  if($("costDefaultMargin") && document.activeElement!==$("costDefaultMargin")) $("costDefaultMargin").value=settings.margin;
-  if($("costMargin") && !$("costMargin").dataset.userChanged) $("costMargin").value=settings.margin;
-  const q=String($("costSearch")?.value||"").trim().toLowerCase();
-  const categoryFilter=String($("costCategoryFilter")?.value||"");
-  const sortMode=String($("costSort")?.value||"name_asc");
-  const rows=costCenterRows()
-    .map(r=>({...r,category:normalizedCostCategory(r)}))
-    .filter(r=>(!q||String(r.product||"").toLowerCase().includes(q)) && (!categoryFilter||r.category===categoryFilter));
-  rows.sort((a,b)=>{
-    if(sortMode==="name_desc") return String(b.product||"").localeCompare(String(a.product||""),"es",{sensitivity:"base"});
-    if(sortMode==="price_asc") return Number(a.suggested||0)-Number(b.suggested||0) || String(a.product||"").localeCompare(String(b.product||""),"es",{sensitivity:"base"});
-    if(sortMode==="price_desc") return Number(b.suggested||0)-Number(a.suggested||0) || String(a.product||"").localeCompare(String(b.product||""),"es",{sensitivity:"base"});
-    return String(a.product||"").localeCompare(String(b.product||""),"es",{sensitivity:"base"});
-  });
-  const list=$("costCenterList"); if(!list) return;
-  if(!rows.length){ list.innerHTML='<div class="empty-state">No hay productos para mostrar con esos filtros.</div>'; return; }
-  list.innerHTML=rows.map(r=>{
-    const listEntry=costListPriceEntry(r.product);
-    const listPrice=listEntry?Number(listEntry.value||0):"";
-    return `
-    <div class="cost-row" data-cost-id="${escapeHtml(r.id)}">
-      <div><strong>${escapeHtml(r.product)}</strong><small>${escapeHtml(r.category)} · ${r.vatMode==="included"?"Costo con IVA incluido":"Costo sin IVA"} · IVA ${Number(r.vatPct).toLocaleString("es-AR")}% · IIBB ${Number(r.iibbPct).toLocaleString("es-AR")}% · margen ${Number(r.marginPct).toLocaleString("es-AR")}%</small></div>
-      <div><span>Costo</span><strong>${money(r.purchase)}</strong></div>
-      <div><span>Costo total</span><strong>${money(r.totalCost)}</strong></div>
-      <div class="cost-price"><span>Sugerido</span><strong>${money(r.suggested)}</strong></div>
-      <div class="cost-list-price">
-        <span>Precio lista</span>
-        <div class="cost-list-price-edit">
-          <input class="cost-list-price-input" type="number" min="0" step="0.01" value="${listPrice}" placeholder="Sin precio">
-          <button type="button" class="secondary cost-save-list-price">Guardar</button>
-        </div>
-        <small>${listEntry?"Precio vigente de Lista de precios":"No está en la Lista de precios"}</small>
-      </div>
-      <div class="cost-row-actions"><button type="button" class="secondary cost-reuse">Editar costo</button><button type="button" class="danger cost-delete">Eliminar</button></div>
-    </div>`;
-  }).join("");
-}
-
-function persistCostDefaults(){
-  const settings={vat:Number($("costDefaultVat")?.value||10.5),iibb:Number($("costDefaultIibb")?.value||3),margin:Number($("costDefaultMargin")?.value||12)};
-  saveCostCenterSettings(settings);
-  if($("costMargin") && !$("costMargin").dataset.userChanged) $("costMargin").value=settings.margin;
-}
-
-async function submitCostCenter(e){
-  e.preventDefault();
-  const settings=costCenterSettings();
-  const product=String($("costProduct")?.value||"").trim();
-  const purchase=Number($("costPurchase")?.value||0);
-  const vatMode=$("costVatMode")?.value||"without";
-  const category=String($("costCategory")?.value||inferCostCategory(product)||"Otros");
-  const marginPct=Number($("costMargin")?.value||settings.margin);
-  if(!product || !(purchase>0)) return alert("Ingresá el producto y un costo de compra mayor a 0.");
-  const calc=calculateCostCenter(purchase,vatMode,settings.vat,settings.iibb,marginPct);
-  const row={id:uid(),product,category,purchase,vatMode,vatPct:settings.vat,iibbPct:settings.iibb,marginPct,...calc,created_at:new Date().toISOString()};
-  let rows=costCenterRows();
-  const key=product.toLocaleLowerCase("es");
-  const existing=rows.findIndex(r=>String(r.product||"").toLocaleLowerCase("es")===key);
-  if(existing>=0){ row.id=rows[existing].id; rows[existing]=row; } else rows.unshift(row);
-  saveCostCenterRows(rows);
-  renderCostResult(row);
-  renderCostCenter();
-}
-
-on("costCenterForm","submit",submitCostCenter);
-on("costSearch","input",renderCostCenter);
-on("costCategoryFilter","change",renderCostCenter);
-on("costSort","change",renderCostCenter);
-on("costProduct","change",()=>{ if($("costCategory")) $("costCategory").value=inferCostCategory($("costProduct")?.value); });
-on("costDefaultVat","change",persistCostDefaults);
-on("costDefaultIibb","change",persistCostDefaults);
-on("costDefaultMargin","change",persistCostDefaults);
-on("costMargin","input",()=>{ if($("costMargin")) $("costMargin").dataset.userChanged="1"; });
-on("clearCostCenter","click",()=>{
-  if(confirm("¿Limpiar todos los cálculos guardados del Centro de costos en este dispositivo?")){ saveCostCenterRows([]); renderCostResult(null); renderCostCenter(); }
-});
-document.addEventListener("click",e=>{
-  const rowEl=e.target.closest(".cost-row"); if(!rowEl) return;
-  const rows=costCenterRows(); const row=rows.find(r=>String(r.id)===String(rowEl.dataset.costId)); if(!row) return;
-  if(e.target.closest(".cost-delete")){ saveCostCenterRows(rows.filter(r=>String(r.id)!==String(row.id))); renderCostCenter(); return; }
-  if(e.target.closest(".cost-save-list-price")){
-    const btn=e.target.closest(".cost-save-list-price");
-    const input=rowEl.querySelector(".cost-list-price-input");
-    const value=Number(input?.value||0);
-    if(!(value>=0)) return alert("Ingresá un precio válido.");
-    const found=costListPriceEntry(row.product);
-    const meta=found?.meta||{};
-    btn.disabled=true;
-    btn.textContent="Guardando…";
-    (async()=>{
-      try{
-        await saveCatalogProduct({
-          oldKey:found?.key||null,
-          name:meta.name||row.product,
-          category:meta.category||normalizedCostCategory(row),
-          value
-        });
-        renderPrices();
-        renderPricePrintSheet();
-        renderCostCenter();
-      }catch(err){
-        btn.disabled=false;
-        btn.textContent="Guardar";
-        alert("No se pudo actualizar el precio de lista: "+err.message);
-      }
-    })();
-    return;
-  }
-  if(e.target.closest(".cost-reuse")){
-    $("costProduct").value=row.product; if($("costCategory")) $("costCategory").value=normalizedCostCategory(row); $("costPurchase").value=row.purchase; $("costVatMode").value=row.vatMode; $("costMargin").value=row.marginPct; $("costMargin").dataset.userChanged="1"; renderCostResult(row); $("costPurchase").focus();
-  }
-});
+    const k=payload.product_key;productPrices[k]=Number(payload.last_price);productCatalogMeta[k]={...productCatalogMeta[k],name:payload.product_name,category:payload.category,is_catalog:payload.is_catalog};localSave();renderPrices();renderPricePrintSheet();return payload;
+  },
+  print(){buildPricePrintDocument(false)}
+};
 
 function renderAll(){ renderHomePanel(); renderDashboard(); renderOrders(); renderMovements(); renderBalances(); renderAccounts(); renderPrices(); renderPricePrintSheet(); renderCostCenter(); renderSuppliers(); }
 
@@ -5039,46 +4856,9 @@ function buildBalancedPriceColumns(){
 }
 
 function renderPricePrintSheet(){
-  const sheet=$("pricePrintSheet");
-  const density=$("priceDensity")?.value||"large";
-  if(sheet) sheet.classList.toggle("density-medium",density==="medium");
-
-  const grid=$("priceSheetGrid");
-  if(!grid) return;
-  grid.innerHTML="";
-
-  const columns=buildBalancedPriceColumns();
-  columns.forEach(chunks=>{
-    const column=document.createElement("div");
-    column.className="price-column";
-
-    chunks.forEach(({category,items})=>{
-      const section=document.createElement("section");
-      section.className="price-category";
-      section.innerHTML=`<h2>${escapeHtml(category.toUpperCase())}</h2><div class="price-category-list"></div>`;
-      const list=section.querySelector(".price-category-list");
-
-      items.forEach(([name,defaultPrice])=>{
-        const row=document.createElement("div");
-        row.className="price-sheet-row";
-        row.innerHTML=`<span class="product">${escapeHtml(name)}</span><span class="price">${money(catalogPrice(name,defaultPrice))}</span>`;
-        list.append(row);
-      });
-
-      column.append(section);
-    });
-
-    grid.append(column);
-  });
-
-  if($("priceSheetTitle")) $("priceSheetTitle").textContent=($("pricePrintTitle")?.value||"LISTA DE PRECIOS").toUpperCase();
-  if($("priceSheetPhone")) $("priceSheetPhone").textContent=$("pricePrintPhone")?.value||"11 3039 0331";
-  const date=$("pricePrintDate")?.value;
-  const dateLabel=date ? new Date(date+"T12:00:00").toLocaleDateString("es-AR") : new Date().toLocaleDateString("es-AR");
-  if($("priceUpdatedDate")) $("priceUpdatedDate").textContent=`▦ Actualizado: ${dateLabel}`;
-  if($("priceSheetDate")) $("priceSheetDate").textContent=date
-    ? `VIGENTE A PARTIR DEL ${dateLabel}`
-    : "";
+  const sheet=$("pricePrintSheet"); if(!sheet||!window.DZListA4)return;
+  const rows=priceEntries().filter(r=>r.is_catalog).map(r=>({name:r.name,category:r.category,price:r.value}));
+  window.DZListA4.render(sheet,rows,{title:$("pricePrintTitle")?.value||"LISTA DE PRECIOS",date:$("pricePrintDate")?.value||"",phone:$("pricePrintPhone")?.value||"11 3039 0331",net:false});
 }
 
 async function loadBaseCatalogPrices(){
@@ -5308,83 +5088,8 @@ async function loadCanvasImage(src){
 }
 
 async function buildPriceCanvas(){
-  const canvas=document.createElement("canvas");
-  canvas.width=A4_W;
-  canvas.height=A4_H;
-  const ctx=canvas.getContext("2d");
-  ctx.fillStyle="#fff";
-  ctx.fillRect(0,0,A4_W,A4_H);
-
-  // Marca de agua aprobada, centrada y muy tenue.
-  try{
-    const watermark=await loadCanvasImage("don-zoilo-watermark.png");
-    const size=690;
-    ctx.save();
-    ctx.globalAlpha=.075;
-    ctx.drawImage(watermark,(A4_W-size)/2,470,size,size);
-    ctx.restore();
-  }catch(_){ /* La lista sigue funcionando aunque la imagen no cargue. */ }
-
-  drawHeaderBrand(ctx,($("pricePrintTitle")?.value||"LISTA DE PRECIOS").toUpperCase(),"CORTES SELECCIONADOS");
-
-  const phone=$("pricePrintPhone")?.value||"11 3039 0331";
-  const boxX=A4_W-355, boxY=24, boxW=310, boxH=91;
-  ctx.fillStyle="#fff";
-  ctx.strokeStyle="#d52b35";
-  ctx.lineWidth=3;
-  ctx.strokeRect(boxX,boxY,boxW,boxH);
-  ctx.fillStyle="#d52b35";
-  canvasText(ctx,"PEDIDOS POR WHATSAPP",boxX+boxW/2,boxY+11,boxW-20,"15px Arial","bold","center");
-  canvasText(ctx,phone,boxX+boxW/2,boxY+35,boxW-20,"27px Arial","bold","center");
-  ctx.fillStyle="#0c2748";
-  canvasText(ctx,"ENTREGAS EN CABA Y GBA OESTE",boxX+boxW/2,boxY+69,boxW-20,"12px Arial","bold","center");
-
-  const margin=42;
-  const gap=14;
-  const colW=(A4_W-margin*2-gap*2)/3;
-  const top=145;
-  const columns=buildBalancedPriceColumns();
-
-  columns.forEach((chunks,col)=>{
-    const x=margin+col*(colW+gap);
-    let y=top;
-    chunks.forEach(({category,items})=>{
-      ctx.fillStyle="#0c2748";
-      ctx.fillRect(x,y,colW,34);
-      ctx.fillStyle="#fff";
-      canvasText(ctx,category.toUpperCase(),x+colW/2,y+7,colW-10,"18px Arial","bold","center");
-      y+=38;
-      items.forEach(([name,defaultPrice])=>{
-        ctx.fillStyle="rgba(255,255,255,.82)";
-        ctx.fillRect(x,y-2,colW,30);
-        ctx.fillStyle="#111";
-        canvasText(ctx,name.toUpperCase(),x+5,y,colW-118,"15px Arial","bold");
-        canvasText(ctx,moneyPlain(catalogPrice(name,defaultPrice)),x+colW-5,y,112,"16px Arial","bold","right");
-        ctx.strokeStyle="#d9dde2";
-        ctx.lineWidth=1;
-        ctx.beginPath(); ctx.moveTo(x+5,y+27); ctx.lineTo(x+colW-5,y+27); ctx.stroke();
-        y+=30;
-      });
-      y+=8;
-    });
-  });
-
-  const footerTop=1650;
-  ctx.strokeStyle="#0c2748"; ctx.lineWidth=4;
-  ctx.beginPath(); ctx.moveTo(42,footerTop); ctx.lineTo(A4_W-42,footerTop); ctx.stroke();
-  ctx.fillStyle="#0c2748";
-  canvasText(ctx,`◉ ${phone}`,62,footerTop+13,240,"15px Arial","bold");
-  canvasText(ctx,"◎ carnesdonzoilo.com.ar",350,footerTop+13,300,"15px Arial","bold");
-  canvasText(ctx,"▣ Entrega en CABA y GBA",690,footerTop+13,300,"15px Arial","bold");
-  const date=$("pricePrintDate")?.value;
-  const dateLabel=date ? new Date(date+"T12:00:00").toLocaleDateString("es-AR") : new Date().toLocaleDateString("es-AR");
-  canvasText(ctx,`▦ Actualizado: ${dateLabel}`,A4_W-55,footerTop+13,250,"15px Arial","bold","right");
-  ctx.strokeStyle="#cbd1d8"; ctx.lineWidth=1;
-  ctx.beginPath(); ctx.moveTo(42,footerTop+42); ctx.lineTo(A4_W-42,footerTop+42); ctx.stroke();
-  canvasText(ctx,"LOS PRECIOS INCLUYEN I.V.A. · SUJETOS A VARIACIÓN SIN PREVIO AVISO",A4_W/2,footerTop+51,A4_W-84,"14px Arial","bold","center");
-  if(date) canvasText(ctx,`VIGENTE A PARTIR DEL ${dateLabel}`,A4_W/2,footerTop+73,A4_W-84,"12px Arial","normal","center");
-  canvasText(ctx,"CARNES DON ZOILO · CASTELAR, BUENOS AIRES · WWW.CARNESDONZOILO.COM.AR",A4_W/2,footerTop+91,A4_W-84,"11px Arial","normal","center");
-  return canvas;
+  const rows=priceEntries().filter(r=>r.is_catalog).map(r=>({name:r.name,category:r.category,price:r.value}));
+  return window.DZListA4.canvas(rows,{title:$("pricePrintTitle")?.value||"LISTA DE PRECIOS",date:$("pricePrintDate")?.value||"",phone:$("pricePrintPhone")?.value||"11 3039 0331",net:false});
 }
 
 function getOrdersForDate(date){
@@ -5606,70 +5311,9 @@ function openSystemPrintDialog(printableHtml, title="Don Zoilo"){
 }
 
 function buildPricePrintDocument(autoPrint=false){
-  renderPricePrintSheet();
-  const sheet=$("pricePrintSheet");
-  if(!sheet) throw new Error("No se encontró la hoja de precios.");
-
-  const popup=window.open("","_blank");
-  if(!popup){
-    alert("El navegador bloqueó la vista de impresión. Habilitá las ventanas emergentes para este sitio.");
-    return;
-  }
-
-  const printableCss=`
-    *{box-sizing:border-box}
-    html,body{width:210mm;height:297mm;overflow:hidden}
-    body{margin:0;padding:5mm;font-family:Arial,sans-serif;color:#111;background:#fff}
-    .price-print-sheet{display:block;position:relative;isolation:isolate;width:198mm;height:285mm;min-height:285mm;max-height:285mm;margin:0 auto;overflow:hidden;background:#fff}
-    .price-watermark{position:absolute;z-index:0;left:50%;top:51%;width:108mm;height:108mm;object-fit:contain;transform:translate(-50%,-50%);opacity:.075;pointer-events:none}
-    .price-print-header,.price-sheet-grid,.price-print-footer{position:relative;z-index:1}
-    .price-print-header{display:grid;grid-template-columns:1fr 1.55fr 1fr;align-items:center;gap:8px;height:26mm;border-bottom:2px solid #0c2748;padding:0 0 2mm;margin:0 0 3mm}
-    .price-brand-name{font-family:Georgia,serif;font-size:24px;font-weight:900;letter-spacing:.5px;color:#0c2748}
-    .price-brand-sub{font-size:7px;letter-spacing:1px;color:#53606d}
-    .price-print-title-wrap{text-align:center}
-    .price-print-title-wrap h1{font-size:28px;margin:0;color:#0c2748;letter-spacing:1px}
-    .price-print-title-wrap div{font-size:10px;color:#c51f2b;font-weight:900;letter-spacing:3px}
-    .price-contact{border:2px solid #d52b35;border-radius:7px;background:#fff;padding:6px 7px;text-align:center;display:flex;flex-direction:column}
-    .price-contact strong{font-size:8px;color:#d52b35}.price-contact span{font-size:17px;font-weight:900;color:#d52b35}.price-contact small{font-size:7px;color:#0c2748;font-weight:800}
-    .price-sheet-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2.6mm;height:238mm;min-height:238mm;align-items:stretch}
-    .price-column{display:flex;flex-direction:column;justify-content:flex-start;gap:2.2mm;min-width:0;height:100%}
-    .price-category{display:block;flex:0 0 auto;border:1px solid #cfd4da;margin:0;break-inside:avoid;overflow:hidden;background:rgba(255,255,255,.86)}
-    .price-category h2{font-size:11px;line-height:1.1;margin:0;padding:5px 6px;text-align:center;background:#0c2748;color:#fff;letter-spacing:.25px}
-    .price-category-list{padding:3px 5px;background:rgba(255,255,255,.72)}
-    .price-sheet-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px;align-items:center;font-size:10.2px;line-height:1.15;min-height:24px;padding:3px 1px;border-bottom:1px solid #e1e4e8}
-    .price-sheet-row:last-child{border-bottom:0}.price-sheet-row .product{font-size:10.2px;font-weight:800;text-transform:uppercase;white-space:normal}.price-sheet-row .price{font-size:10.5px;font-weight:900;white-space:nowrap}
-    .price-print-footer{height:15mm;margin:2mm 0 0;border-top:2px solid #0c2748;text-align:center;display:flex;flex-direction:column;gap:1px;padding-top:1.5mm;color:#0c2748}
-    .price-footer-contact{display:grid;grid-template-columns:1fr 1.35fr 1.45fr 1.25fr;gap:2mm;align-items:center;padding:0 1mm 1.6mm;border-bottom:1px solid #cbd1d8;font-size:7.2px;font-weight:800;text-align:center;white-space:nowrap}
-    .price-print-footer>strong{padding-top:1mm;font-size:8px}.price-print-footer>span,.price-print-footer>small{font-size:7px}
-    .print-help{display:none}
-    @page{size:A4 portrait;margin:5mm}
-    @media screen{body{background:#e9ecef}.price-print-sheet{box-shadow:0 5px 24px rgba(0,0,0,.18)}.print-help{display:block;position:sticky;top:0;margin:-5mm -5mm 5mm;padding:12px;background:#101820;color:#fff;text-align:center;font-size:14px}}
-    @media print{body{padding:0}.price-print-sheet{box-shadow:none}.print-help{display:none!important}.price-watermark{opacity:.07}.price-category,.price-category-list{background:rgba(255,255,255,.82);-webkit-print-color-adjust:exact;print-color-adjust:exact}.price-category h2,.price-contact{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
-  `
-
-  popup.document.open();
-  popup.document.write(`<!doctype html>
-  <html lang="es">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Lista de precios Don Zoilo</title>
-    <style>${printableCss}</style>
-  </head>
-  <body>
-    <div class="print-help">En Android: menú ⋮ → Compartir → Imprimir, o Guardar como PDF.</div>
-    ${sheet.outerHTML}
-    <script>
-      window.addEventListener("load",()=>{
-        ${autoPrint ? 'setTimeout(()=>window.print(),350);' : ''}
-      });
-    <\/script>
-  </body>
-  </html>`);
-  popup.document.close();
-  popup.focus();
+  const rows=priceEntries().filter(r=>r.is_catalog).map(r=>({name:r.name,category:r.category,price:r.value}));
+  window.DZListA4.open(rows,{title:$("pricePrintTitle")?.value||"LISTA DE PRECIOS",date:$("pricePrintDate")?.value||"",phone:$("pricePrintPhone")?.value||"11 3039 0331",net:false},autoPrint);
 }
-
 
 on("thermalPriceList","click",async()=>{
   try{
