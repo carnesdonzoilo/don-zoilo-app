@@ -6,6 +6,13 @@
   <meta name="theme-color" content="#101820" />
   <title>Don Zoilo | Operaciones</title>
   <link rel="stylesheet" href="styles.css?v=35.3.88" />
+<style id="dz-pricing-layout">
+@media screen {
+ main.container:has(>#costCenter.active){max-width:1680px;width:100%;padding-inline:clamp(6px,1vw,16px)}
+ #costCenter>.panel{padding:clamp(6px,1vw,14px);min-width:0}
+ #dzPricingFrame{display:block;width:100%;max-width:100%;min-width:0}
+}
+</style>
 </head>
 <body>
   <header class="topbar">
@@ -940,7 +947,7 @@
 
 
     <section id="costCenter" class="view">
-      <div class="panel"><h2>Formación de precios</h2><p class="muted">Costos privados, proveedores, impuestos y rentabilidad. Los precios se publican en la lista de gestión únicamente con tu aprobación.</p><iframe id="dzPricingFrame" title="Formación de precios" data-src="formacion-precios.html?v=35.3.88" style="width:100%;height:82vh;min-height:540px;border:1px solid #d5dbe1;border-radius:8px;background:#fff" loading="lazy"></iframe></div>
+      <div class="panel"><h2>Formación de precios</h2><p class="muted">Costos privados, proveedores, impuestos y rentabilidad. Los precios se publican en la lista de gestión únicamente con tu aprobación.</p><iframe id="dzPricingFrame" title="Formación de precios" data-src="formacion-precios.html?v=35.3.88-layout2" style="width:100%;height:82vh;min-height:360px;border:1px solid #d5dbe1;border-radius:8px;background:#fff" loading="lazy"></iframe></div>
     </section>
 
     <section id="prices" class="view">
@@ -1231,5 +1238,22 @@
   <script src="balance-diario.js?v=35.3.88"></script>
   <script src="vencimientos.js?v=35.3.88"></script>
   <script src="estadisticas.js?v=35.3.88"></script>
+<script id="dz-pricing-fit">
+(()=>{
+ const frame=document.getElementById('dzPricingFrame'), section=document.getElementById('costCenter');
+ if(!frame||!section)return;
+ let observer=null,raf=0;
+ const fit=()=>{cancelAnimationFrame(raf);raf=requestAnimationFrame(()=>{try{
+  if(!section.classList.contains('active')||!frame.clientWidth)return;
+  const body=frame.contentDocument?.body;if(!body||!body.children.length)return;
+  const height=Math.max(360,Math.ceil(body.getBoundingClientRect().height)+4);
+  if(Math.abs(frame.clientHeight-height)>2)frame.style.height=height+'px';
+ }catch(_){}})};
+ const connect=()=>{observer?.disconnect();try{const body=frame.contentDocument?.body;if(body&&window.ResizeObserver){observer=new ResizeObserver(fit);observer.observe(body);}fit();}catch(_){}};
+ frame.addEventListener('load',connect);
+ new MutationObserver(fit).observe(section,{attributes:true,attributeFilter:['class']});
+ window.addEventListener('resize',fit,{passive:true});
+})();
+</script>
 </body>
 </html>
