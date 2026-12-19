@@ -47,7 +47,7 @@ const PRICES_STORAGE_KEY = "don_zoilo_product_prices_v1";
 const PRICE_META_STORAGE_KEY = "don_zoilo_product_catalog_meta_v1";
 const SAFETY_BACKUP_KEY = "don_zoilo_safety_backup_v1";
 const SAFETY_BACKUP_PREVIOUS_KEY = "don_zoilo_safety_backup_previous_v1";
-const APP_VERSION = "35.3.89.1";
+const APP_VERSION = "35.3.89.2";
 function localLoad(){
   movements = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
   orders = JSON.parse(localStorage.getItem(ORDERS_STORAGE_KEY) || "[]");
@@ -580,7 +580,7 @@ async function saveEditedOrderGroup(items, card){
         unit_price:row.unit_price,
         total:row.total,
         payment_method:payment,
-        notes:setOrderRemitoNumberNotes(first.notes||"",remitoNumber),
+        notes:setOrderRemitoNumberNotes(isWhatsAppAutoOrder(first)?String(first.notes||"").split("|").filter(n=>n.trim()!=="CLIENTE_NUEVO").join("|").trim():first.notes||"",remitoNumber),
         delivered:false,
         delivered_at:null,
         created_at:existing?.created_at||now
@@ -1797,6 +1797,7 @@ function renderOrders(){
           <div class="order-client">${escapeHtml(first.client)}</div>
           <div class="order-info">${fmtDate(first.delivery_date)} · ${escapeHtml((first.payment_method||"").replace("_"," "))} · Remito ${escapeHtml(remitoDisplayNumber(items))}</div>
           ${items.some(i=>isWhatsAppAutoOrder(i))?'<div class="order-info">📲 WhatsApp · revisar cantidades y precios</div>':""}
+          ${!allDelivered&&items.some(i=>isWhatsAppAutoOrder(i)&&/(?:^|\|)\s*CLIENTE_NUEVO(?:\s*\||$)/.test(String(i.notes||"")))?'<div class="order-info">Cliente nuevo o no reconocido · verificá el nombre y la forma de cobro</div>':""}
         </div>
         <label class="delivery-check"><input type="checkbox" class="delivery-checkbox" ${allDelivered?"checked":""} ${allDelivered?"disabled":""}>Entregado</label>
       </div>
