@@ -47,7 +47,7 @@ const PRICES_STORAGE_KEY = "don_zoilo_product_prices_v1";
 const PRICE_META_STORAGE_KEY = "don_zoilo_product_catalog_meta_v1";
 const SAFETY_BACKUP_KEY = "don_zoilo_safety_backup_v1";
 const SAFETY_BACKUP_PREVIOUS_KEY = "don_zoilo_safety_backup_previous_v1";
-const APP_VERSION = "35.3.87";
+const APP_VERSION = "35.3.89.1";
 function localLoad(){
   movements = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
   orders = JSON.parse(localStorage.getItem(ORDERS_STORAGE_KEY) || "[]");
@@ -1058,7 +1058,14 @@ function deliveryPaymentMovementId(batchKey){ return `delivery-payment-${batchKe
 function orderBatchTotal(items){ return items.reduce((s,i)=>s+Number(i.total||0),0); }
 function orderBatchKg(items){ return items.reduce((s,i)=>s+(((i.unit||"kg")==="kg")?Number(i.quantity||0):0),0); }
 
+function isWhatsAppAutoOrder(item){
+  return /(?:^|\|)\s*ORIGEN:WHATSAPP_AUTO(?:\s*\||$)/.test(String(item?.notes||""));
+}
+
 function openDeliveryConfirmation(batchKey,items){
+  if(items.some(i=>isWhatsAppAutoOrder(i)) && items.some(i=>Number(i.unit_price||0)<=0)){
+    return alert("Este pedido de WhatsApp tiene productos sin precio. Revisá y completá todos los precios antes de confirmar la entrega.");
+  }
   if(items.every(i=>i.delivered)) return alert("Este pedido ya fue entregado.");
   pendingDeliveryBatch={batchKey,items};
   $("deliveryConfirmClient").textContent=items[0].client||"";
@@ -1073,6 +1080,9 @@ function openDeliveryConfirmation(batchKey,items){
 async function confirmBatchDelivery(){
   if(!pendingDeliveryBatch) return;
   const {batchKey,items}=pendingDeliveryBatch;
+  if(items.some(i=>isWhatsAppAutoOrder(i)) && items.some(i=>Number(i.unit_price||0)<=0)){
+    return alert("Completá los precios antes de contabilizar un pedido automático de WhatsApp.");
+  }
   if(items.every(i=>i.delivered)) return alert("Este pedido ya fue entregado.");
 
   const btn=$("confirmDeliveryBtn");
@@ -1656,6 +1666,101 @@ async function saveQuickExpense(event){
   }
 }
 
+
+// V35.3.89: cambio de fecha atómico por lote, separado de editar productos/precios.
+let pendingOrderDateChange=null;
+function openOrderDateChange(batchKey,items){
+  const batch=orders.filter(o=>batchKeyForOrder(o)===batchKey);
+  if(!batch.length) return alert("No se encontró el remito. Actualizá los pedidos.");
+  const dates=new Set(batch.map(o=>o.delivery_date));
+  if(dates.size!==1 || (batch.some(o=>o.delivered) && !batch.every(o=>o.delivered))){
+    return alert("El remito tiene fechas o estados diferentes entre sus productos. No se modificó nada; actualizá y revisalo.");
+  }
+  const oldDate=batch[0].delivery_date, delivered=batch.every(o=>o.delivered);
+  const linkedPayments=movements.filter(m=>m.type==="cobro" &&
+    (m.id===deliveryPaymentMovementId(batchKey) || m.source_order_id===batchKey || batch.some(o=>o.id===m.source_order_id)) &&
+    (m.id===deliveryPaymentMovementId(batchKey) || /PAGADO_CONTADO_AL_ENTREGAR|^Cobro automático /.test(String(m.notes||""))));
+  pendingOrderDateChange={batchKey,ids:batch.map(o=>o.id),oldDate,delivered};
+  $("orderDateChangeInfo").textContent=`${batch[0].client} · Remito ${remitoDisplayNumber(batch)} · Fecha actual: ${fmtDate(oldDate)}`;
+  $("orderDateChangeValue").value=oldDate;
+  $("orderDateChangeWarning").textContent=delivered
+    ?"Se corregirá la fecha del remito y de sus ventas vinculadas, sin generar otra venta. No cambia la fecha de entrega real ni la de cobranzas independientes."
+    :"Se moverá el pedido completo a la fecha seleccionada, sin crear otro pedido.";
+  $("orderDateChangeMovePayment").checked=false;
+  $("orderDateChangePaymentLabel").hidden=!delivered||!linkedPayments.length;
+  $("orderDateChangeError").textContent="";
+  const d=$("orderDateChangeDialog");
+  if(typeof d.showModal==="function") d.showModal(); else d.setAttribute("open","");
+}
+function closeOrderDateChange(){
+  pendingOrderDateChange=null;
+  const d=$("orderDateChangeDialog");
+  if(typeof d?.close==="function") d.close(); else d?.removeAttribute("open");
+}
+async function saveOrderDateChange(event){
+  event.preventDefault();
+  const pending=pendingOrderDateChange;
+  if(!pending) return;
+  const {batchKey,ids,oldDate,delivered}=pending;
+  const newDate=$("orderDateChangeValue").value;
+  const movePayment=!$("orderDateChangePaymentLabel").hidden && $("orderDateChangeMovePayment").checked;
+  const errorBox=$("orderDateChangeError"),btn=$("orderDateChangeSave");
+  let saved=false;
+  errorBox.textContent="";
+  if(!newDate){errorBox.textContent="Seleccioná la nueva fecha.";return;}
+  if(newDate===oldDate){closeOrderDateChange();return;}
+  btn.disabled=true;
+  $("orderDateChangeCancel").disabled=true;
+  try{
+    if(supabaseClient){
+      const {data,error}=await supabaseClient.rpc("dz_change_order_date",{
+        p_batch_id:batchKey,p_expected_ids:ids,p_old_date:oldDate,p_new_date:newDate,
+        p_expected_delivered:delivered,p_move_auto_payment:movePayment
+      });
+      if(error) throw error;
+      // El cambio ya se confirmó en una única transacción. Si falla la recarga,
+      // reflejar la respuesta exacta sin repetir la operación.
+      const updatedOrders=new Set(data.order_ids||[]);
+      const updatedMoves=new Set([...(data.sale_ids||[]),...(data.payment_ids||[])]);
+      orders=orders.map(o=>updatedOrders.has(o.id)?{...o,delivery_date:newDate}:o);
+      movements=movements.map(m=>updatedMoves.has(m.id)?{...m,date:newDate}:m);
+    }else{
+      // El modo local no tiene transacciones entre ventas y pedidos.
+      // No permite corregir remitos contabilizados sin Supabase.
+      const rows=orders.filter(o=>batchKeyForOrder(o)===batchKey);
+      if(delivered || rows.some(o=>o.delivered)) throw new Error("Conectá Supabase para cambiar la fecha de un remito contabilizado.");
+      if(rows.length!==ids.length || rows.some(o=>!ids.includes(o.id)||o.delivery_date!==oldDate)) throw new Error("El pedido cambió, volvé a abrirlo.");
+      if(movements.some(m=>m.type==="venta" && movementMatchesBatch(m,batchKey,rows))) throw new Error("Hay una venta vinculada; conectá Supabase para revisar.");
+      const before=orders;
+      orders=orders.map(o=>ids.includes(o.id)?{...o,delivery_date:newDate}:o);
+      try{localSave();}catch(e){orders=before;throw e;}
+    }
+    saved=true;
+    selectedRemitoBatches.delete(batchKey);
+    $("ordersFilterDate").value=newDate;
+    closeOrderDateChange();
+    renderAll(); buildOrderSheet();
+    window.dispatchEvent(new CustomEvent("donzoilo:remote-change",{detail:{table:"orders"}}));
+    window.dispatchEvent(new CustomEvent("donzoilo:remote-change",{detail:{table:"movements"}}));
+    showDeliveryToast(`Fecha corregida: ${fmtDate(newDate)}.`);
+  }catch(e){
+    if(saved){alert("La fecha se guardó. Actualizá la pantalla para ver todos los cambios.");return;}
+    const msg=String(e?.message||e);
+    errorBox.textContent=/dz_change_order_date|PGRST202/i.test(msg)
+      ?"Falta ejecutar la actualización SQL V35.3.89 en Supabase. No se modificó nada."
+      :msg;
+  }finally{
+    btn.disabled=false;
+    $("orderDateChangeCancel").disabled=false;
+  }
+}
+on("orderDateChangeForm","submit",saveOrderDateChange);
+on("orderDateChangeCancel","click",closeOrderDateChange);
+on("orderDateChangeDialog","cancel",event=>{
+  if($("orderDateChangeSave")?.disabled){event.preventDefault();return;}
+  pendingOrderDateChange=null;
+});
+
 function renderOrders(){
   const date=$("ordersFilterDate")?.value;
   const filtered=orders.filter(o=>!date||o.delivery_date===date);
@@ -1691,6 +1796,7 @@ function renderOrders(){
         <div>
           <div class="order-client">${escapeHtml(first.client)}</div>
           <div class="order-info">${fmtDate(first.delivery_date)} · ${escapeHtml((first.payment_method||"").replace("_"," "))} · Remito ${escapeHtml(remitoDisplayNumber(items))}</div>
+          ${items.some(i=>isWhatsAppAutoOrder(i))?'<div class="order-info">📲 WhatsApp · revisar cantidades y precios</div>':""}
         </div>
         <label class="delivery-check"><input type="checkbox" class="delivery-checkbox" ${allDelivered?"checked":""} ${allDelivered?"disabled":""}>Entregado</label>
       </div>
@@ -1711,6 +1817,7 @@ function renderOrders(){
       <div class="group-footer">
         <button type="button" class="generate-remito-btn">🧾 Generar remito</button>
         <button type="button" class="edit-order-btn">✏️ Editar pedido</button>
+        <button type="button" class="change-order-date-btn secondary">📅 Cambiar fecha</button>
         <button type="button" class="delete-order-btn">🗑 Eliminar pedido</button>
       </div>
       <div class="signed-tools">
@@ -1802,6 +1909,7 @@ function renderOrders(){
     }
 
     card.querySelector(".generate-remito-btn").addEventListener("click",()=>openRemito(items));
+    card.querySelector(".change-order-date-btn").addEventListener("click",()=>openOrderDateChange(batchId,items));
 
     const editArea=card.querySelector(".edit-group");
     const editItemsList=card.querySelector(".edit-items-list");
@@ -3818,6 +3926,7 @@ document.querySelectorAll(".tab").forEach(btn=>btn.addEventListener("click",()=>
   document.querySelectorAll(".view").forEach(x=>x.classList.remove("active"));
   btn.classList.add("active");
   $(btn.dataset.view).classList.add("active");
+  if(btn.dataset.view==="orderSheet") resetOrderSheetToToday();
 }));
 
 $("movementForm").addEventListener("submit", async (e)=>{
@@ -4304,6 +4413,7 @@ function setOrderRemitoNumberNotes(notes,number){
 function remitoVisibleNotes(items){
   return [...new Set(items
     .map(i=>String(i.notes||"")
+      .replace(/(?:^|\|)\s*ORIGEN:WHATSAPP_AUTO\s*(?=\||$)/g,"")
       .replace(/(?:^|\|)\s*REMITO_FISICO:[^|]*(?=\||$)/g,"")
       .replace(/^\s*\|\s*|\s*\|\s*$/g,"")
       .replace(/\s*\|\s*/g," · ")
@@ -4537,7 +4647,18 @@ function ordersAsText(date){
     .join("\n\n");
 }
 
+let sheetDefaultDay=null;
+function resetOrderSheetToToday(){
+  sheetDefaultDay=todayISO();
+  $("sheetDate").value=sheetDefaultDay;
+  buildOrderSheet();
+}
+
 function buildOrderSheet(){
+  // Nunca mezclar pedidos de distintos días si el campo queda vacío.
+  const today=todayISO();
+  if(!$("sheetDate").value || sheetDefaultDay!==today) $("sheetDate").value=today;
+  sheetDefaultDay=today;
   const date=$("sheetDate").value;
   const title=$("sheetTitle").value.trim()||"PEDIDOS DON ZOILO";
   $("printSheetTitle").textContent=date?`${title} – ${sheetDateLong(date)}`:title;
@@ -4582,6 +4703,7 @@ function buildOrderSheet(){
 $("sheetDate").addEventListener("change",buildOrderSheet);
 $("sheetTitle").addEventListener("input",buildOrderSheet);
 $("refreshSheet").addEventListener("click",buildOrderSheet);
+on("sheetToday","click",resetOrderSheetToToday);
 
 $("copyOrders").addEventListener("click",async()=>{
   const text=ordersAsText($("sheetDate").value);
@@ -5531,6 +5653,7 @@ $("installBtn").addEventListener("click",async()=>{
 });
 
 (async function init(){
+  if($("appVersionLabel")) $("appVersionLabel").textContent=APP_VERSION;
   if($("movementDate")) $("movementDate").value=todayISO();
   if($("orderDate")) $("orderDate").value=todayISO();
   if($("importOrderDate")) $("importOrderDate").value=todayISO();
@@ -5538,6 +5661,7 @@ $("installBtn").addEventListener("click",async()=>{
   if($("dateFrom")) $("dateFrom").value=monthStart();
   if($("dateTo")) $("dateTo").value=todayISO();
   if($("homeSelectedDate")) $("homeSelectedDate").value=dateWithOffset(1);
+  if($("sheetDate")) $("sheetDate").value=todayISO();
   if($("pricePrintDate")) $("pricePrintDate").value=todayISO();
   localLoad();
   updateSafetyStatus();
