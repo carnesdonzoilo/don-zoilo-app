@@ -1,8 +1,11 @@
 {
   "name": "don-zoilo-app",
-  "version": "31.1.0",
+  "version": "35.3.89",
   "private": true,
   "engines": {
     "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
   }
 }
