@@ -1,0 +1,124 @@
+DON ZOILO GESTIÓN — ACTUALIZACIÓN 35.3.89
+Base: ZIP don-zoilo-app-main (5).zip, commit f2a131304a5b1757637719a6666a6bf257aada60.
+Se conservaron Abastecimiento piloto 5, Formación de precios y todos los demás módulos.
+
+PRIMER PASO: FECHAS Y HOJA DE PEDIDOS
+1. Hacer respaldo JSON desde la app. No borrar la base existente ni restaurar un respaldo antiguo.
+2. En Supabase, abrir el proyecto actual de Don Zoilo > SQL Editor > New query.
+   Copiar todo EJECUTAR_EN_SUPABASE_V35_3_89.sql y ejecutar una vez.
+   Es una migración aditiva: agrega dos tablas privadas y dos funciones operativas.
+   No modifica fechas ni ventas existentes durante la instalación.
+   Si aparece un error, detenerse y comunicarlo; no ejecutar scripts de versiones anteriores.
+3. En GitHub, en el repositorio de la APP INTERNA, subir únicamente los archivos indicados:
+      app.js
+      index.html
+      styles.css
+      package.json
+      api/whatsapp.mjs
+      lib/whatsapp-orders.mjs
+      EJECUTAR_EN_SUPABASE_V35_3_89.sql
+      LEER_PRIMERO_V35_3_89.txt
+      tests/frontend.test.mjs
+      tests/whatsapp.test.mjs
+   El ZIP incluye la app completa como referencia. Si el repositorio cambió desde el 8/12,
+   comparar primero los archivos que se van a reemplazar y no pisar cambios posteriores.
+   Mantener intactos cloud-config.js y la configuración existente de Vercel.
+4. Esperar el despliegue de Vercel y abrir la app; verificar la versión 35.3.89.
+   En Hoja pedidos, la fecha inicial y al volver a entrar es HOY. Se puede consultar otra
+   fecha sin perderla mientras se permanece en esa pantalla; el botón Hoy la restablece.
+5. Para corregir un remito: Pedidos > localizar el remito > Cambiar fecha > Guardar fecha.
+   Todas las líneas se mueven juntas. Un remito contabilizado actualiza la fecha de sus
+   ventas vinculadas; no crea ventas, ni cobra, ni modifica cantidades, importes o números.
+   El cobro de contado automático conserva su fecha salvo que se marque expresamente
+   «Corregir también el cobro de contado automático». Afecta los informes del día si se mueve.
+   Los cobros manuales, fecha/hora real de entrega y foto del remito firmado se mantienen.
+   Si hay incoherencias contables, la operación se frena en vez de modificar datos a ciegas.
+   La corrección de remitos contabilizados necesita Supabase. No altera movimientos manuales
+   que no están asociados a un pedido/remito en Pedidos.
+   Verificá primero un pedido pendiente real con fecha incorrecta, luego un remito
+   contabilizado que efectivamente necesite corrección. Preferir pruebas en un clon.
+
+SEGUNDO PASO: RECEPCIÓN AUTOMÁTICA WHATSAPP
+El receptor /api/whatsapp está preparado para la API oficial de Meta; no requiere Make
+ni Zapier. Todavía no está activo: depende de registrar/verificar una cuenta y configurar
+el webhook y las variables de entorno de Vercel. Número previsto: 11 3039-0331.
+
+IMPORTANTE: si ese número ya tiene WhatsApp o WhatsApp Business, NO desvincularlo ni
+borrarlo. Comprobar primero que el alta mediante coexistencia esté disponible para esa
+cuenta. Si el mismo número es emisor y receptor, no asumir que los mensajes a uno
+mismo se entreguen al webhook. Romi puede enviar desde su número a la línea receptora;
+Leandro necesitará otro número emisor o el mecanismo que se acuerde durante la prueba.
+Los pedidos de chats individuales son los únicos admitidos; no se leen grupos ni chats
+privados de clientes ni se procesan mensajes salientes.
+
+Activación guiada recomendada:
+A. En Meta for Developers, agregar el producto WhatsApp Cloud API a una app del negocio.
+   Comenzar con el número de prueba que la configuración de Meta proporcione, no con la
+   línea comercial en uso hasta confirmar compatibilidad y comportamiento.
+   Identificar el Phone Number ID (no es el teléfono escrito), App Secret y token.
+B. En Vercel > proyecto Don Zoilo > Settings > Environment Variables (servidor):
+   WHATSAPP_APP_SECRET        = App Secret de Meta
+   WHATSAPP_VERIFY_TOKEN      = cadena aleatoria propia, secreta, para verificar webhook
+   WHATSAPP_PHONE_NUMBER_ID   = ID que muestra Meta para el número receptor de prueba
+   WHATSAPP_ALLOWED_SENDERS   = wa_id exactos autorizados, separados por coma
+                               (solo Romi y otro teléfono emisor propio, sin espacios)
+   SUPABASE_URL               = URL del proyecto existente
+   SUPABASE_SERVICE_ROLE_KEY  = clave JWT service_role del proyecto existente
+                               (no anon; nunca en cloud-config.js ni en GitHub)
+   WHATSAPP_SEND_REPLIES      = false para iniciar; true para habilitar confirmaciones
+   WHATSAPP_ACCESS_TOKEN      = token de Meta con permiso whatsapp_business_messaging
+                                (necesario únicamente si se habilitan respuestas)
+   WHATSAPP_GRAPH_VERSION     = versión de Graph API vigente de tu configuración (vXX.X)
+                                (necesaria si se habilitan respuestas)
+   No usar prefijos NEXT_PUBLIC ni compartir estas credenciales por WhatsApp o chat.
+   La base histórica usa acceso anon; esta actualización no cambia ese esquema. Conviene
+   incorporar autenticación y RLS estricta antes de abrir el sistema a clientes externos.
+C. Desplegar de nuevo después de configurar variables. En Meta > WhatsApp > Configuration:
+   Callback URL = https://don-zoilo-app.vercel.app/api/whatsapp
+   Verify token = el mismo WHATSAPP_VERIFY_TOKEN
+   Suscribir el campo messages de WhatsApp Business Account.
+   El endpoint comprueba la firma HMAC de Meta, el ID receptor y la lista de emisores.
+D. Probar desde un número autorizado. Los clientes deben existir previamente en el
+   historial del sistema. Cada mensaje nuevo genera pedidos PENDIENTES, no ventas.
+   Reintentos del mismo ID de mensaje de Meta no duplican pedidos. Dos mensajes enviados
+   aparte, aunque tengan el mismo texto, serán dos pedidos y deben revisarse.
+   Un mensaje con una modificación/cancelación o formato incorrecto se rechaza completo.
+   Las modificaciones y cancelaciones se hacen en el sistema (por ahora).
+E. Tras confirmar el flujo, habilitar respuestas y luego planificar la línea comercial
+   con Meta. No migrar el número actual hasta verificar si puede seguir usándose en
+   su aplicación WhatsApp Business con coexistencia. No hace falta compartir tokens.
+   Los estados internos solo se consultan en Supabase > dz_whatsapp_events; no guardan el
+   texto original ni el número emisor. Si falla la respuesta pero el pedido se cargó,
+   revisar la app antes de reenviar; la respuesta no se reintenta automáticamente.
+
+Ejemplos (un cliente o varios por mensaje):
+Ramos 21/12
+60k lomo
+10 k suprema fresca
+2 vacíos
+1/2 g chorizo
+
+NOI mañana
+1 vacío fresco
+
+Fecha: 23/12
+Haedo
+1 c picaña
+15,5 kg roast beef
+
+Sin fecha: antes de 04:20 hora argentina, se destina al reparto del día; desde 04:20,
+al próximo día de reparto (lunes a sábado, sin calendario automático de feriados).
+Se puede pedir un domingo explícitamente. «Hoy», «mañana», fechas DD/MM, DD/MM/AAAA y
+días de semana (la próxima ocurrencia) son reconocidos. Fecha pasada rechazada.
+Por defecto se carga cuenta corriente y se consulta el último precio de cada producto.
+Si no se reconoce el precio, queda en cero para revisar y no se permite contabilizar
+una entrega automática con precios faltantes. Se deben revisar pesos reales y unidades
+antes de emitir/entregar. El formulario normal de importación manual no fue alterado.
+
+PRUEBAS DE ESTA ENTREGA
+npm test (Node 20+): 9 pruebas aprobadas. Se probó el cálculo de fecha, el parser,
+firma HMAC, emisores autorizados, webhook y llamadas simuladas a Supabase, hoja del día,
+edición y conservación de IDs/importes y manejo del error SQL.
+No se ejecutó el SQL ni se desplegó la app en la cuenta real. No hay datos reales
+modificados ni conexión real de Meta validada. El SQL requiere prueba en Supabase y
+verificación del flujo completo antes del uso operativo.
