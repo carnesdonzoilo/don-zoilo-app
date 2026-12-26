@@ -1,5 +1,6 @@
 import {createHmac,timingSafeEqual} from "node:crypto";
 import {parseWhatsAppOrder} from "../lib/whatsapp-orders.mjs";
+import {isExpenseMessage,parseWhatsAppExpenses} from "../lib/whatsapp-expenses.mjs";
 
 // Vercel Node.js, Web Request/Response API. Nunca se leen credenciales del navegador.
 function secureEqual(a,b){
@@ -36,12 +37,13 @@ function config(){
   if(c.sendReplies && (!c.accessToken||!/^v\d+\.\d+$/.test(c.graphVersion||"")))throw new Error("Faltan datos de respuesta de WhatsApp.");
   return c;
 }
-async function rpc(c,payload){
-  const res=await fetch(c.dbUrl+"/rest/v1/rpc/dz_register_whatsapp_order",{
+async function rpc(c,payload,expense=false){
+  const operation=expense?"dz_register_whatsapp_expenses":"dz_register_whatsapp_order";
+  const res=await fetch(c.dbUrl+"/rest/v1/rpc/"+operation,{
     method:"POST",headers:{"Content-Type":"application/json",apikey:c.dbKey,Authorization:"Bearer "+c.dbKey},
     body:JSON.stringify(payload),signal:AbortSignal.timeout(12000)
   });
-  if(!res.ok)throw new Error("No se pudo registrar el pedido. HTTP "+res.status);
+  if(!res.ok)throw new Error("No se pudo registrar "+(expense?"el gasto":"el pedido")+". HTTP "+res.status);
   return res.json();
 }
 function formatDate(s){return s.split("-").reverse().join("/");}
@@ -52,6 +54,15 @@ export function confirmationText(result){
   return "✅ Pedido(s) registrado(s) en Don Zoilo, pendientes de revisión:\n"+orders+
     "\n"+result.items+" renglón(es)."+(result.missing_prices?"\n⚠️ "+result.missing_prices+" sin precio. Completalos en la app antes de confirmar.":"")+
     "\nRevisá cantidades, pesos y precios antes de emitir el remito.";
+}
+export function expenseConfirmationText(result){
+  if(result.status==="rejected")return "⚠️ No se cargó ningún gasto. "+result.reason+"\nRevisá el formato y volvé a enviarlo.";
+  if(result.status!=="created")return null;
+  const formatted=n=>Number(n).toLocaleString("es-AR",{style:"currency",currency:"ARS",maximumFractionDigits:2});
+  const rows=(result.summary||[]).map(x=>x.concept+" · "+formatted(x.amount)+" · "+x.payment_method+" ("+x.category+")").join("\n");
+  // WhatsApp limita el tamaño de un mensaje de texto; conservar fecha y total.
+  const head="✅ "+result.items+" gasto(s) registrado(s) en Don Zoilo · "+formatDate(result.date)+"\nTotal: "+formatted(result.total);
+  return head+(rows?"\n"+rows.slice(0,3000):"")+"\nPodés revisar o corregirlos en Gastos.";
 }
 async function sendAck(c,to,text){
   if(!c.sendReplies||!text)return;
@@ -78,19 +89,24 @@ export async function POST(request){
         if(change.field!=="messages"||String(v.metadata?.phone_number_id)!==String(c.phoneId))continue;
         for(const m of v.messages||[]){
           if(!c.allow.has(digits(m.from))||m.group_id||m.context?.group_id||!m.id)continue;
-          let parsed=[],error=null;
+          let parsed=[],expenseData=null,error=null;
+          const expense=m.type==="text"&&isExpenseMessage(m.text?.body);
           const ts=Number(m.timestamp);
           if(!Number.isFinite(ts)||ts<=0)continue;
           const received=new Date(ts*1000);
           if(!Number.isFinite(+received))continue;
           try{
-            if(m.type!=="text")throw new Error("Por ahora solo se aceptan pedidos de texto.");
-            parsed=parseWhatsAppOrder(m.text?.body,received);
+            if(m.type!=="text")throw new Error("Por ahora solo se aceptan mensajes de texto.");
+            if(expense)expenseData=parseWhatsAppExpenses(m.text?.body,received);
+            else parsed=parseWhatsAppOrder(m.text?.body,received);
           }catch(e){error=String(e.message||"Formato incorrecto.").slice(0,240);}
-          const result=await rpc(c,{p_message_id:m.id,p_received_at:received.toISOString(),p_groups:parsed,p_parse_error:error});
+          const shared={p_message_id:m.id,p_received_at:received.toISOString(),p_parse_error:error};
+          const result=await rpc(c,expense
+            ?{...shared,p_expense_date:expenseData?.date??null,p_items:expenseData?.items??[]}
+            :{...shared,p_groups:parsed},expense);
           // El rechazo y el alta quedan deduplicados antes de responder. Si la respuesta
           // falla, no repetimos la venta ni volvemos a intentar la confirmación al reentregar.
-          try{await sendAck(c,digits(m.from),confirmationText(result));}catch(e){console.warn("Pedido procesado; respuesta no confirmada.",e.message);}
+          try{await sendAck(c,digits(m.from),expense?expenseConfirmationText(result):confirmationText(result));}catch(e){console.warn("Mensaje procesado; respuesta no confirmada.",e.message);}
         }
       }
     }
