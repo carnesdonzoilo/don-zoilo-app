@@ -47,7 +47,7 @@ const PRICES_STORAGE_KEY = "don_zoilo_product_prices_v1";
 const PRICE_META_STORAGE_KEY = "don_zoilo_product_catalog_meta_v1";
 const SAFETY_BACKUP_KEY = "don_zoilo_safety_backup_v1";
 const SAFETY_BACKUP_PREVIOUS_KEY = "don_zoilo_safety_backup_previous_v1";
-const APP_VERSION = "35.3.89.2";
+const APP_VERSION = "35.3.89.3";
 function localLoad(){
   movements = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
   orders = JSON.parse(localStorage.getItem(ORDERS_STORAGE_KEY) || "[]");
@@ -580,7 +580,7 @@ async function saveEditedOrderGroup(items, card){
         unit_price:row.unit_price,
         total:row.total,
         payment_method:payment,
-        notes:setOrderRemitoNumberNotes(isWhatsAppAutoOrder(first)?String(first.notes||"").split("|").filter(n=>n.trim()!=="CLIENTE_NUEVO").join("|").trim():first.notes||"",remitoNumber),
+        notes:setOrderRemitoNumberNotes(removeReceiptReview(isWhatsAppAutoOrder(first)?String(first.notes||"").split("|").filter(n=>n.trim()!=="CLIENTE_NUEVO").join("|").trim():first.notes||""),remitoNumber),
         delivered:false,
         delivered_at:null,
         created_at:existing?.created_at||now
@@ -638,14 +638,15 @@ function updateSelectedRemitosUi(){
   }
 }
 
-async function signedReceiptForBatch(batchKey){
-  if(signedReceiptCache.has(batchKey)) return signedReceiptCache.get(batchKey);
+async function signedReceiptForBatch(batchKey,force=false){
+  if(!force&&signedReceiptCache.has(batchKey)) return signedReceiptCache.get(batchKey);
   if(!supabaseClient) return null;
   const {data,error}=await supabaseClient
     .from("signed_receipts")
     .select("*")
     .eq("batch_id",batchKey)
-    .order("created_at",{ascending:false})
+    .order("created_at",{ascending:false,nullsFirst:false})
+    .order("id",{ascending:false})
     .limit(1)
     .maybeSingle();
   if(error) throw error;
@@ -692,185 +693,233 @@ async function uploadSignedReceipt(batchKey,items,file){
 }
 
 
-// V35.3.51 — lectura asistida del remito físico.
-// La foto se archiva como siempre y el OCR SOLO propone cambios. Nada se guarda
-// hasta que el usuario revisa el formulario y toca "Guardar cambios".
-function receiptOcrNorm(value){
-  return String(value||"")
-    .normalize("NFD").replace(/[\u0300-\u036f]/g,"")
-    .toUpperCase().replace(/[^A-Z0-9]+/g," ").replace(/\s+/g," ").trim();
+// V35.3.89.3 — revisión de la foto separada de la venta.
+const receiptReadsInProgress=new Set();
+function reviewedReceiptId(item){
+  return String(item?.notes||"").split("|").map(s=>s.trim()).find(s=>s.startsWith("REMITO_REVISADO:"))?.slice("REMITO_REVISADO:".length)||"";
 }
-
-function receiptOcrNumber(value){
-  let raw=String(value||"").replace(/\s/g,"").replace(/\$/g,"");
-  if(!raw) return 0;
-  const lastComma=raw.lastIndexOf(","), lastDot=raw.lastIndexOf(".");
-  if(lastComma>=0 && lastDot>=0){
-    if(lastComma>lastDot) raw=raw.replace(/\./g,"").replace(",",".");
-    else raw=raw.replace(/,/g,"");
-  }else if(lastComma>=0){
-    const decimals=raw.length-lastComma-1;
-    raw=decimals<=2 ? raw.replace(/\./g,"").replace(",",".") : raw.replace(/,/g,"");
-  }else if(lastDot>=0){
-    const decimals=raw.length-lastDot-1;
-    if(decimals===3 && /^\d{1,3}(?:\.\d{3})+$/.test(raw)) raw=raw.replace(/\./g,"");
-  }
-  const n=Number(raw.replace(/[^0-9.-]/g,""));
-  return Number.isFinite(n)?n:0;
+function removeReceiptReview(notes){
+  return String(notes||"").split("|").map(s=>s.trim()).filter(s=>s&&!s.startsWith("REMITO_REVISADO:")).join(" | ");
 }
-
-function receiptOcrNumbers(line){
-  return (String(line||"").match(/\$?\s*\d[\d.]*?(?:,\d+)?(?=\s|$|[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ])/g)||[])
-    .map(receiptOcrNumber).filter(n=>Number.isFinite(n)&&n>0);
+function receiptOrderSnapshot(items){
+  return items.map(o=>({
+    id:o.id,batch_id:o.batch_id??null,client:o.client,delivery_date:o.delivery_date,
+    product:o.product,quantity:Number(o.quantity),unit:o.unit??null,unit_price:Number(o.unit_price),
+    total:Number(o.total),payment_method:o.payment_method,notes:o.notes??null,delivered:Boolean(o.delivered)
+  })).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
 }
-
-function receiptOcrProductTokens(product){
-  const ignored=new Set(["DE","DEL","LA","LAS","EL","LOS","SIN","CON","FRESCO","FRESCA","ENVASADO","ENVASADA","OFERTA","CAJA","KG"]);
-  const aliases={
-    "ROASTBEEF":["ROAST","BEEF","ROSBIF"],
-    "ROAST BEEF":["ROAST","BEEF","ROSBIF"],
-    "NALGA SIN TAPA":["NALGA","TAPA"],
-    "BIFE DE CHORIZO":["BIFE","CHORIZO"],
-    "BIFE CHORIZO":["BIFE","CHORIZO"],
-    "BIFE CON LOMO":["BIFE","LOMO"],
-    "PATA Y MUSLO":["PATA","MUSLO"],
-    "TAPA DE ASADO":["TAPA","ASADO"]
-  };
-  const norm=receiptOcrNorm(product);
-  if(aliases[norm]) return aliases[norm];
-  return norm.split(" ").filter(t=>t.length>=3&&!ignored.has(t));
+function applyReviewedOrders(batchKey,saved){
+  orders=orders.filter(o=>batchKeyForOrder(o)!==batchKey).concat(saved);
+  localSave(); renderAll(); buildOrderSheet();
 }
-
-function receiptOcrLineForProduct(lines,product){
-  const tokens=receiptOcrProductTokens(product);
-  if(!tokens.length) return null;
-  let best=null,score=0;
-  for(const line of lines){
-    const norm=receiptOcrNorm(line);
-    const hits=tokens.filter(t=>norm.includes(t)).length;
-    const ratio=hits/tokens.length;
-    const current=ratio + (hits>=2?0.25:0);
-    if(hits && current>score){best=line;score=current;}
-  }
-  return score>=0.55?best:null;
+function receiptRPCError(error){
+  return /PGRST202|Could not find the function|dz_confirm_receipt_weights|dz_deliver_reviewed_receipt/i.test(String(error?.message||""))
+    ?"Falta ejecutar la actualización SQL de remitos en Supabase. No se modificó nada."
+    :String(error?.message||error);
 }
-
-function receiptOcrRemitoNumber(text){
-  const raw=String(text||"");
-  const patterns=[
-    /(?:REMITO|RTO)\s*(?:NRO\.?|N[°º]?|NUM(?:ERO)?\.?|#)?\s*[:\-]?\s*([A-Z0-9-]{2,20})/i,
-    /(?:NRO\.?|N[°º]|NUM(?:ERO)?\.?)\s*[:\-]?\s*([0-9]{2,20})/i
-  ];
-  for(const re of patterns){const m=raw.match(re);if(m?.[1]) return String(m[1]).replace(/^REMITO\s*/i,"").trim();}
-  return "";
-}
-
-function receiptOcrGuessItem(line,item){
-  if(!line) return null;
-  const nums=receiptOcrNumbers(line);
-  if(!nums.length) return null;
-  const currentQty=Number(item.quantity||0), currentPrice=Number(item.unit_price||0);
-  let quantity=0, unit_price=0;
-  const qtyCandidates=nums.filter(n=>n>0&&n<1000);
-  if(qtyCandidates.length){
-    quantity=qtyCandidates.reduce((best,n)=>Math.abs(n-currentQty)<Math.abs(best-currentQty)?n:best,qtyCandidates[0]);
-  }
-  const priceCandidates=nums.filter(n=>n>=500);
-  if(priceCandidates.length&&currentPrice>0){
-    unit_price=priceCandidates.reduce((best,n)=>Math.abs(n-currentPrice)<Math.abs(best-currentPrice)?n:best,priceCandidates[0]);
-    if(Math.abs(unit_price-currentPrice)>Math.max(5000,currentPrice*.45)) unit_price=0;
-  }
-  if(!unit_price && nums.length>=3){
-    const possible=nums.find(n=>n>=1000&&n<1000000);
-    if(possible) unit_price=possible;
-  }
-  return {quantity:quantity||0,unit_price:unit_price||0,line};
-}
-
 async function analyzeSignedReceiptImage(file,items){
   if(!window.Tesseract) throw new Error("El lector OCR todavía no está disponible.");
-  const result=await Tesseract.recognize(file,"spa");
-  const text=result?.data?.text||"";
-  const lines=text.split(/\r?\n/).map(x=>x.replace(/\s+/g," ").trim()).filter(Boolean);
-  return {
-    text,
-    remito:receiptOcrRemitoNumber(text),
-    rows:items.map(item=>({item,guess:receiptOcrGuessItem(receiptOcrLineForProduct(lines,item.product),item)}))
-  };
+  // OCR gratuito, en el dispositivo. Una pasada sobre toda la hoja más un
+  // recorte ampliado del encabezado de los talonarios Don Zoilo.
+  const worker=await window.Tesseract.createWorker("spa");
+  let bitmap;
+  try{
+    await worker.setParameters({tessedit_pageseg_mode:"11"});
+    let full=file,header=null;
+    try{
+      bitmap=await createImageBitmap(file);
+      const w=bitmap.width,h=bitmap.height;
+      const scale=Math.min(2,2200/Math.max(w,h));
+      full=document.createElement("canvas");
+      full.width=Math.max(1,Math.round(w*scale));full.height=Math.max(1,Math.round(h*scale));
+      const ctx=full.getContext("2d");
+      ctx.drawImage(bitmap,0,0,full.width,full.height);
+      // Reforzar tinta sobre papel azul sin eliminar trazos claros.
+      const pixels=ctx.getImageData(0,0,full.width,full.height);
+      const d=pixels.data;
+      for(let i=0;i<d.length;i+=4){
+        const v=.30*d[i]+.59*d[i+1]+.11*d[i+2];
+        const x=Math.max(0,Math.min(255,(v-128)*1.17+128));
+        d[i]=d[i+1]=d[i+2]=x;
+      }
+      ctx.putImageData(pixels,0,0);
+      // Talonario manuscrito: el N° impreso suele estar arriba a la derecha.
+      if(h>w){
+        const x=Math.floor(w*.50),y=Math.round(h*.13/10)*10,cw=w-x,ch=Math.min(h-y,Math.round(h*.28/10)*10);
+        header=document.createElement("canvas");
+        const hs=Math.min(2,1800/Math.max(cw,ch));
+        header.width=Math.ceil(cw*hs);header.height=Math.ceil(ch*hs);
+        header.getContext("2d").drawImage(bitmap,x,y,cw,ch,0,0,header.width,header.height);
+      }
+    }catch(e){full=file;header=null;}
+    const initial=await worker.recognize(full);
+    const result=window.DZReceiptOCR.read(initial?.data?.text||"",items);
+    if(header){
+      try{
+        const extra=await worker.recognize(header);
+        const other=window.DZReceiptOCR.remitoNumber(extra?.data?.text||"");
+        if(other&&result.remito&&other!==result.remito){
+          result.numberWarning="Lecturas diferentes del número: "+result.remito+" / "+other+". Verificalo en la foto.";
+          result.remito="";
+        }else if(other&&!result.remito)result.remito=other;
+      }catch(e){console.warn("No se pudo leer el encabezado.");}
+    }
+    return result;
+  }finally{
+    bitmap?.close();
+    await worker.terminate();
+  }
 }
-
-function showReceiptOcrReview(items,card,result){
+async function readReceiptForBatch(batchKey,items,receipt,source){
+  if(receiptReadsInProgress.has(batchKey))return;
+  receiptReadsInProgress.add(batchKey);
+  const loading=document.createElement("dialog");
+  loading.style.cssText="width:min(450px,90vw);border:0;border-radius:16px;padding:22px";
+  loading.innerHTML='<strong>Leyendo remito…</strong><p class="muted">Estoy buscando los productos y los pesos de la foto. No se registra ninguna venta.</p><button class="secondary" type="button">Cancelar lectura</button>';
+  document.body.append(loading);
+  loading.showModal();
+  let cancelled=false;
+  loading.querySelector("button").onclick=()=>{cancelled=true;loading.close();};
+  loading.addEventListener("cancel",()=>{cancelled=true;});
+  let timer;
+  try{
+    const read=async()=>{
+      let input=source;
+      if(!input){
+        const {data,error}=await supabaseClient.storage.from("signed-remitos").download(receipt.storage_path);
+        if(error)throw error;
+        input=data;
+      }
+      return await analyzeSignedReceiptImage(input,items);
+    };
+    let result;
+    try{
+      result=await Promise.race([read(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("La lectura tardó demasiado.")),90000);})]);
+    }catch(e){
+      console.warn("Lectura del remito:",e);
+      result=window.DZReceiptOCR.read("",items);
+      result.error="No se pudo leer la imagen automáticamente. "+String(e?.message||"")+" Revisá la foto o volvé a intentar la lectura de la copia archivada.";
+    }
+    if(!cancelled){
+      loading.close();
+      showReceiptOcrReview(batchKey,items,receipt,result);
+    }
+  }finally{
+    clearTimeout(timer);
+    loading.remove();
+    receiptReadsInProgress.delete(batchKey);
+  }
+}
+function showReceiptOcrReview(batchKey,items,receipt,result){
   document.getElementById("receiptOcrReviewDialog")?.remove();
-  const detected=result?.rows?.filter(x=>x.guess&&(x.guess.quantity||x.guess.unit_price))||[];
+  const existing=orderRemitoNumberFromNotes(items[0]);
+  const existingSuffix=(existing.match(/\d{4}$/)||[])[0]||"";
+  const mismatch=existingSuffix&&result.remito&&existingSuffix!==result.remito;
   const dialog=document.createElement("dialog");
   dialog.id="receiptOcrReviewDialog";
-  dialog.style.cssText="width:min(760px,94vw);max-height:90vh;border:0;border-radius:16px;padding:0;box-shadow:0 18px 60px #0005";
-  const remitoCurrent=orderRemitoNumberFromNotes(items[0])||"";
+  dialog.style.cssText="width:min(850px,95vw);max-width:850px;max-height:92vh;border:0;border-radius:16px;padding:0;box-shadow:0 18px 60px #0005";
+  const photo=String(receipt.public_url||"");
+  const showPhoto=/^https?:\/\//i.test(photo);
   dialog.innerHTML=`
-    <div style="padding:18px 18px 10px;border-bottom:1px solid #ddd">
-      <h3 style="margin:0 0 5px">📷 Datos detectados del remito</h3>
-      <div class="muted">La foto ya quedó archivada. Revisá todo: <strong>nada se modifica todavía</strong>.</div>
+    <div style="padding:15px 18px 12px;border-bottom:1px solid #ddd">
+      <h2 style="margin:0 0 4px;font-size:1.25rem">Revisar remito · ${escapeHtml(items[0].client||"")}</h2>
+      <div class="muted">${fmtDate(items[0].delivery_date)} · Foto archivada · Sin contabilizar</div>
     </div>
-    <div style="padding:16px;overflow:auto;max-height:62vh">
-      <label style="display:block;margin-bottom:14px"><strong>N.º de remito</strong>
-        <input class="receipt-ocr-remito" value="${escapeHtml(result?.remito||remitoCurrent)}" placeholder="Revisar número" style="width:100%;margin-top:5px">
-      </label>
-      <div style="display:grid;gap:10px">
-        ${items.map((item,i)=>{
-          const found=result?.rows?.[i]?.guess;
-          const q=found?.quantity||Number(item.quantity||0);
-          const p=found?.unit_price||Number(item.unit_price||0);
-          const changedQ=found?.quantity&&Math.abs(found.quantity-Number(item.quantity||0))>.001;
-          const changedP=found?.unit_price&&Math.abs(found.unit_price-Number(item.unit_price||0))>.01;
-          return `<div class="receipt-ocr-row" data-order-id="${escapeHtml(item.id)}" style="border:1px solid #ddd;border-radius:10px;padding:10px">
-            <div style="font-weight:700;margin-bottom:7px">${escapeHtml(item.product)}</div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-              <label>Cantidad / kg<input class="receipt-ocr-qty" type="number" min="0" step="0.01" value="${q}" style="width:100%"><small>Actual: ${Number(item.quantity||0).toLocaleString("es-AR")}${changedQ?" · detectado diferente":""}</small></label>
-              <label>Precio<input class="receipt-ocr-price" type="number" min="0" step="0.01" value="${p}" style="width:100%"><small>Actual: ${money(item.unit_price||0)}${changedP?" · detectado diferente":""}</small></label>
+    <div style="padding:14px 18px;overflow:auto;max-height:62vh">
+      ${showPhoto?`<details open style="margin-bottom:14px"><summary style="cursor:pointer;font-weight:700">Foto del remito (tocá para plegar)</summary>
+        <img src="${escapeHtml(photo)}" alt="Foto archivada del remito" style="display:block;max-width:100%;max-height:300px;margin:8px auto;object-fit:contain;cursor:zoom-in" class="receipt-photo"></details>`:""}
+      <label style="display:block;margin-bottom:12px"><strong>N.º de remito · últimos 4 dígitos</strong>
+        <input class="receipt-ocr-remito" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" value="${escapeHtml(result.remito||"")}" placeholder="0000" style="width:100%;margin-top:4px"></label>
+      ${mismatch?`<div class="notice">El número leído no coincide con el que ya estaba registrado (${escapeHtml(existing)}). Revisá que la foto sea del cliente correcto.</div>`:existing&&!result.remito?`<small class="muted">Número registrado: ${escapeHtml(existing)}. La foto no permitió verificarlo.</small>`:""}
+      ${result.numberWarning?`<div class="notice">${escapeHtml(result.numberWarning)}</div>`:""}
+      ${result.error?`<div class="notice">${escapeHtml(result.error)}</div>`:""}
+      <div class="muted" style="margin:8px 0">Kilos reales para carne y pollo; huevos, maples y cajones de pollo por unidad. Se mantiene el precio del pedido salvo que lo corrijas.</div>
+      ${result.rows.some(r=>!r.guess&&r.item.unit===r.unit&&Number(r.item.quantity)>0)?'<button type="button" class="secondary use-previous-weights" style="margin:0 0 10px">Usar cantidades ya cargadas (sólo misma unidad)</button>':""}
+      <div style="display:grid;gap:9px">
+        ${result.rows.map(r=>{
+          const item=r.item;
+          const q=r.guess?.quantity??"";
+          const unit=r.unit;
+          return `<div class="receipt-ocr-row" data-order-id="${escapeHtml(item.id)}" data-unit="${unit}" style="border:1px solid ${q===""?"#cc9c3a":"#d7dce0"};border-radius:10px;padding:10px">
+            <div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><strong>${escapeHtml(item.product)}</strong><span style="font-weight:700;color:${q===""?"#966100":"#21724b"}">${q===""?"Revisar cantidad":"Leído"}</span></div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px">
+              <label>Cantidad real (${unit})<input class="receipt-ocr-qty" type="text" inputmode="decimal" value="${q}" placeholder="Revisar" style="width:100%" required><small>Pedido: ${Number(item.quantity||0).toLocaleString("es-AR")} ${escapeHtml(item.unit||"kg")}</small></label>
+              <label>Precio por ${unit}<input class="receipt-ocr-price" type="text" inputmode="decimal" value="${Number(item.unit_price||0)||""}" style="width:100%" required>${r.guess?.printedPrice&&Math.abs(r.guess.printedPrice-Number(item.unit_price||0))>.01?`<small style="color:#966100">Precio leído: ${money(r.guess.printedPrice)} · confirmar diferencia</small>`:""}</label>
             </div>
-            ${found?.line?`<small class="muted" style="display:block;margin-top:7px">OCR: ${escapeHtml(found.line)}</small>`:`<small class="muted" style="display:block;margin-top:7px">No se detectó una línea clara: se conserva el dato actual.</small>`}
+            <div style="display:flex;justify-content:space-between;gap:8px;margin-top:4px"><small class="muted">${escapeHtml(r.guess?.line||r.reason)}</small><strong class="receipt-row-total" style="white-space:nowrap">—</strong></div>
           </div>`;
         }).join("")}
       </div>
-      ${!detected.length?`<div class="notice" style="margin-top:12px">No encontré cambios confiables automáticamente. Podés corregir los campos manualmente antes de continuar.</div>`:""}
+      ${result.unassigned.length?`<details style="margin-top:10px"><summary>Otros renglones detectados (revisá si falta algún artículo)</summary><div style="white-space:pre-wrap;font-size:.88rem">${escapeHtml(result.unassigned.join("\n"))}</div></details>`:""}
+      <p class="muted small">Si hay un producto de más o de menos, cerrá, usá Editar pedido y volvé a leer la copia archivada.</p>
+      <div style="display:flex;justify-content:space-between;font-size:1.15rem;font-weight:700"><span>Total revisado</span><span class="receipt-grand-total">—</span></div>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:14px"><input class="receipt-ocr-verified" type="checkbox" style="width:auto"> Revisé el cliente, el número, todos los productos, cantidades y precios contra el remito.</label>
+      <p class="receipt-ocr-error" role="alert" style="color:#a22323;font-weight:600;margin:6px 0"></p>
     </div>
-    <div style="padding:12px 16px;border-top:1px solid #ddd;display:flex;justify-content:flex-end;gap:8px">
+    <div style="padding:12px 16px;border-top:1px solid #ddd;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px">
       <button type="button" class="secondary receipt-ocr-cancel">Cerrar sin cambiar</button>
-      <button type="button" class="primary receipt-ocr-apply">Confirmar y guardar cambios</button>
+      <button type="button" class="primary receipt-ocr-apply">Confirmar remito</button>
     </div>`;
-  document.body.appendChild(dialog);
-  dialog.querySelector(".receipt-ocr-cancel").onclick=()=>dialog.close();
-  dialog.querySelector(".receipt-ocr-apply").onclick=async()=>{
-    const button=dialog.querySelector(".receipt-ocr-apply");
-    const remito=dialog.querySelector(".receipt-ocr-remito").value.trim();
-    const remitoInput=card.querySelector(".edit-remito-number");
-    if(remitoInput) remitoInput.value=remito;
-    dialog.querySelectorAll(".receipt-ocr-row").forEach(src=>{
-      const id=src.dataset.orderId;
-      const dst=[...card.querySelectorAll(".edit-item-row")].find(r=>r.dataset.orderId===id);
-      if(!dst) return;
-      dst.querySelector(".edit-quantity").value=src.querySelector(".receipt-ocr-qty").value;
-      dst.querySelector(".edit-price").value=src.querySelector(".receipt-ocr-price").value;
-      // Fuerza a que el formulario reconozca el valor cargado por OCR igual que si se hubiera escrito a mano.
-      dst.querySelector(".edit-quantity").dispatchEvent(new Event("input",{bubbles:true}));
-      dst.querySelector(".edit-price").dispatchEvent(new Event("input",{bubbles:true}));
-    });
-    card.querySelector(".edit-group")?.classList.remove("hidden");
-    button.disabled=true;
-    button.textContent="Guardando...";
-    try{
-      // V35.3.55: al confirmar el OCR se guarda el pedido real, no queda sólo precargado visualmente.
-      await saveEditedOrderGroup(items,card);
-      if(document.body.contains(dialog)) dialog.close();
-    }finally{
-      if(document.body.contains(button)){
-        button.disabled=false;
-        button.textContent="Confirmar y guardar cambios";
-      }
-    }
+  document.body.append(dialog);
+  const photoElement=dialog.querySelector(".receipt-photo");
+  if(photoElement)photoElement.onclick=()=>{
+    const zoom=photoElement.style.maxHeight==="none";
+    photoElement.style.maxHeight=zoom?"300px":"none";
+    photoElement.style.cursor=zoom?"zoom-in":"zoom-out";
   };
-  dialog.addEventListener("close",()=>dialog.remove());
-  if(typeof dialog.showModal==="function") dialog.showModal(); else dialog.setAttribute("open","");
+  const rows=[...dialog.querySelectorAll(".receipt-ocr-row")];
+  const verified=dialog.querySelector(".receipt-ocr-verified");
+  const errorBox=dialog.querySelector(".receipt-ocr-error");
+  const apply=dialog.querySelector(".receipt-ocr-apply");
+  const cancel=dialog.querySelector(".receipt-ocr-cancel");
+  const number=dialog.querySelector(".receipt-ocr-remito");
+  function update(){
+    let total=0,ready=true;
+    for(const row of rows){
+      const q=row.querySelector(".receipt-ocr-qty"),p=row.querySelector(".receipt-ocr-price");
+      const quantity=window.DZReceiptOCR.reviewQuantity(q.value,row.dataset.unit);
+      const price=window.DZReceiptOCR.reviewPrice(p.value);
+      const valid=quantity!==null&&price!==null;
+      const amount=Math.round(quantity*price*100)/100;
+      row.querySelector(".receipt-row-total").textContent=valid?money(amount):"—";
+      if(valid)total+=amount;else ready=false;
+    }
+    dialog.querySelector(".receipt-grand-total").textContent=ready?money(total):"Faltan datos";
+    apply.disabled=!(ready&&verified.checked&&/^\d{4}$/.test(number.value.trim()));
+  }
+  dialog.addEventListener("input",e=>{if(e.target!==verified)verified.checked=false;errorBox.textContent="";update();});
+  dialog.querySelector(".use-previous-weights")?.addEventListener("click",()=>{
+    for(const row of rows){
+      const input=row.querySelector(".receipt-ocr-qty"),original=items.find(i=>i.id===row.dataset.orderId);
+      if(!input.value&&original?.unit===row.dataset.unit&&window.DZReceiptOCR.reviewQuantity(original.quantity,row.dataset.unit)!==null)input.value=original.quantity;
+    }
+    verified.checked=false;update();
+  });
+  cancel.onclick=()=>dialog.close();
+  dialog.addEventListener("cancel",e=>{if(cancel.disabled)e.preventDefault();});
+  apply.onclick=async()=>{
+    if(apply.disabled)return;
+    const suffix=number.value.trim();
+    const physical=existingSuffix===suffix&&/^[A-Za-z0-9 -]{0,36}[0-9]{4}$/.test(existing)?existing:suffix;
+    const edits=rows.map(row=>({id:row.dataset.orderId,unit:row.dataset.unit,quantity:window.DZReceiptOCR.reviewQuantity(row.querySelector(".receipt-ocr-qty").value,row.dataset.unit),unit_price:window.DZReceiptOCR.reviewPrice(row.querySelector(".receipt-ocr-price").value)}));
+    if(existingSuffix&&suffix!==existingSuffix&&!confirm("El número confirmado es diferente al registrado. ¿Confirmás que corresponde a este pedido?"))return;
+    apply.disabled=true;cancel.disabled=true;apply.textContent="Guardando remito…";
+    dialog.querySelectorAll("input").forEach(i=>i.disabled=true);
+    try{
+      if(!supabaseClient)throw new Error("Conectá Supabase para confirmar el remito.");
+      const {data,error}=await supabaseClient.rpc("dz_confirm_receipt_weights",{
+        p_batch:batchKey,p_receipt:receipt.id,p_number:physical,p_expected:receiptOrderSnapshot(items),p_rows:edits
+      });
+      if(error)throw error;
+      dialog.close();
+      try{applyReviewedOrders(batchKey,data);showDeliveryToast("Remito confirmado. La entrega sigue pendiente.");}
+      catch(e){alert("El remito ya se guardó. Actualizá la pantalla antes de continuar.");}
+    }catch(e){errorBox.textContent=receiptRPCError(e);}
+    finally{dialog.querySelectorAll("input").forEach(i=>i.disabled=false);cancel.disabled=false;apply.textContent="Confirmar remito";update();}
+  };
+  dialog.addEventListener("close",()=>{dialog.remove();renderOrders();});
+  update();
+  dialog.showModal();
 }
 
 async function showSignedReceipt(batchKey,items){
@@ -879,7 +928,7 @@ async function showSignedReceipt(batchKey,items){
     if(!receipt) return alert("Este pedido todavía no tiene una foto firmada.");
     if($("signedReceiptImage")) $("signedReceiptImage").src=receipt.public_url;
     if($("signedReceiptMeta")){
-      $("signedReceiptMeta").textContent=`${items[0]?.client||""} · ${fmtDate(items[0]?.delivery_date)} · ${remitoSequence(items)}`;
+      $("signedReceiptMeta").textContent=`${items[0]?.client||""} · ${fmtDate(items[0]?.delivery_date)} · ${remitoDisplayNumber(items)}`;
     }
     const dialog=$("signedReceiptDialog");
     if(typeof dialog?.showModal==="function") dialog.showModal();
@@ -894,7 +943,7 @@ function remitoHtmlForItems(items){
   const total=items.reduce((sum,item)=>sum+Number(item.total||0),0);
   const updatedBalance=remitoUpdatedBalance(items);
   const notes=remitoVisibleNotes(items).join(" · ") || "—";
-  const remitoNo=remitoSequence(items);
+  const remitoNo=remitoDisplayNumber(items);
   const rows=items.map(item=>`
     <tr>
       <td>${Number(item.quantity||0).toLocaleString("es-AR")}</td>
@@ -1062,14 +1111,24 @@ function isWhatsAppAutoOrder(item){
   return /(?:^|\|)\s*ORIGEN:WHATSAPP_AUTO(?:\s*\||$)/.test(String(item?.notes||""));
 }
 
-function openDeliveryConfirmation(batchKey,items){
+async function openDeliveryConfirmation(batchKey,items){
   if(items.some(i=>isWhatsAppAutoOrder(i)) && items.some(i=>Number(i.unit_price||0)<=0)){
     return alert("Este pedido de WhatsApp tiene productos sin precio. Revisá y completá todos los precios antes de confirmar la entrega.");
   }
   if(items.every(i=>i.delivered)) return alert("Este pedido ya fue entregado.");
-  pendingDeliveryBatch={batchKey,items};
+  let receipt=null;
+  if(supabaseClient){
+    try{
+      receipt=await signedReceiptForBatch(batchKey,true);
+      if(receipt&&!items.every(i=>reviewedReceiptId(i)===receipt.id)){
+        return alert("Hay una foto sin revisar. Tocá Leer copia archivada, verificá los kilajes y confirmá el remito antes de entregar.");
+      }
+      if(!receipt&&items.some(i=>reviewedReceiptId(i)))return alert("Falta la copia archivada. Volvé a cargarla antes de entregar.");
+    }catch(e){return alert("No se pudo verificar el remito: "+e.message);}
+  }
+  pendingDeliveryBatch={batchKey,items,receiptId:receipt?.id||null};
   $("deliveryConfirmClient").textContent=items[0].client||"";
-  $("deliveryConfirmNumber").textContent=`N.º ${remitoSequence(items)}`;
+  $("deliveryConfirmNumber").textContent=`N.º ${remitoDisplayNumber(items)}`;
   $("deliveryConfirmTotal").textContent=money(orderBatchTotal(items));
   $("deliveryConfirmDate").textContent=fmtDate(items[0].delivery_date);
   if($("deliveryPaidCash")) $("deliveryPaidCash").checked=false;
@@ -1079,7 +1138,7 @@ function openDeliveryConfirmation(batchKey,items){
 
 async function confirmBatchDelivery(){
   if(!pendingDeliveryBatch) return;
-  const {batchKey,items}=pendingDeliveryBatch;
+  const {batchKey,items,receiptId}=pendingDeliveryBatch;
   if(items.some(i=>isWhatsAppAutoOrder(i)) && items.some(i=>Number(i.unit_price||0)<=0)){
     return alert("Completá los precios antes de contabilizar un pedido automático de WhatsApp.");
   }
@@ -1089,6 +1148,28 @@ async function confirmBatchDelivery(){
   const paidCash=Boolean($("deliveryPaidCash")?.checked);
   btn.disabled=true;
   try{
+    if(supabaseClient && receiptId){
+      // Una sola transacción: estado entregado + venta + cobro opcional.
+      const {data,error}=await supabaseClient.rpc("dz_deliver_reviewed_receipt",{
+        p_batch:batchKey,p_expected:receiptOrderSnapshot(items),p_receipt:receiptId,p_paid_cash:paidCash
+      });
+      if(error)throw new Error(receiptRPCError(error));
+      const d=$("deliveryConfirmDialog");
+      if(typeof d.close==="function")d.close();else d.removeAttribute("open");
+      pendingDeliveryBatch=null;
+      try{
+        const posted=data.movements||[];
+        const ids=new Set(posted.map(m=>m.id));
+        movements=posted.concat(movements.filter(m=>!ids.has(m.id)));
+        applyReviewedOrders(batchKey,data.orders);
+        showDeliveryToast(paidCash?"Pedido entregado y cobrado de contado.":"Pedido entregado y contabilizado.");
+      }catch(e){alert("La entrega se registró. Actualizá la pantalla antes de continuar.");}
+      return;
+    }
+    if(supabaseClient){
+      const latest=await signedReceiptForBatch(batchKey,true);
+      if(latest||items.some(i=>reviewedReceiptId(i)))throw new Error("Hay una copia de remito que requiere revisión. Cerrá y volvé a abrir el pedido.");
+    }
     const deliveredAt=new Date().toISOString();
     const ids=items.map(i=>i.id);
 
@@ -1783,6 +1864,8 @@ function renderOrders(){
   grouped.forEach(([batchId,items])=>{
     const first=items[0];
     const allDelivered=items.every(x=>x.delivered);
+    const reviewed=reviewedReceiptId(first);
+    const confirmedReview=reviewed&&items.every(x=>reviewedReceiptId(x)===reviewed)&&(!signedReceiptCache.has(batchId)||signedReceiptCache.get(batchId)?.id===reviewed);
     const total=items.reduce((a,x)=>a+Number(x.total||0),0);
     const card=document.createElement("div");
     card.className="order-group"+(allDelivered?" delivered":"");
@@ -1799,7 +1882,7 @@ function renderOrders(){
           ${items.some(i=>isWhatsAppAutoOrder(i))?'<div class="order-info">📲 WhatsApp · revisar cantidades y precios</div>':""}
           ${!allDelivered&&items.some(i=>isWhatsAppAutoOrder(i)&&/(?:^|\|)\s*CLIENTE_NUEVO(?:\s*\||$)/.test(String(i.notes||"")))?'<div class="order-info">Cliente nuevo o no reconocido · verificá el nombre y la forma de cobro</div>':""}
         </div>
-        <label class="delivery-check"><input type="checkbox" class="delivery-checkbox" ${allDelivered?"checked":""} ${allDelivered?"disabled":""}>Entregado</label>
+        <label class="delivery-check"><input type="checkbox" class="delivery-checkbox" ${allDelivered?"checked":""} ${allDelivered?"disabled":""}>${!allDelivered&&confirmedReview?"Confirmar entrega":"Entregado"}</label>
       </div>
 
       <div class="group-items">
@@ -1811,7 +1894,7 @@ function renderOrders(){
       </div>
 
       <div class="group-total">
-        <span class="order-status ${allDelivered?"done":"pending"}">${allDelivered?"Entregado y contabilizado":"Pendiente"}</span>
+        <span class="order-status ${allDelivered?"done":"pending"}">${allDelivered?"Entregado y contabilizado":confirmedReview?"Remito confirmado · falta entrega":signedReceiptCache.get(batchId)?"Foto archivada · falta revisar":"Pendiente"}</span>
         <strong>${money(total)}</strong>
       </div>
 
@@ -1823,10 +1906,11 @@ function renderOrders(){
       </div>
       <div class="signed-tools">
         <label class="upload-signed-btn">
-          📷 Cargar remito firmado
-          <input type="file" accept="image/*" capture="environment" class="signed-file-input">
+          ${allDelivered?"📷 Cargar remito firmado":"📷 Cargar foto y leer kilajes"}
+          <input type="file" accept="image/*" class="signed-file-input">
         </label>
         <button type="button" class="view-signed-btn">👁️ Ver copia firmada</button>
+        ${allDelivered?"":'<button type="button" class="read-signed-btn">Leer copia archivada</button>'}
       </div>
 
       <div class="edit-group hidden">
@@ -1869,33 +1953,38 @@ function renderOrders(){
     const signedInput=card.querySelector(".signed-file-input");
     signedInput.addEventListener("change",async()=>{
       const file=signedInput.files?.[0];
-      if(!file) return;
+      if(!file||receiptReadsInProgress.has(batchId)) return;
+      signedInput.disabled=true;
       const label=card.querySelector(".upload-signed-btn");
       const original=label.childNodes[0]?.textContent||"";
       try{
         label.childNodes[0].textContent=" Subiendo... ";
-        await uploadSignedReceipt(batchId,items,file);
+        const receipt=await uploadSignedReceipt(batchId,items,file);
         if(allDelivered){
           alert("Remito firmado guardado correctamente. Como el pedido ya está entregado, no se modificaron sus datos.");
           return;
         }
         label.childNodes[0].textContent=" Leyendo remito... ";
-        try{
-          const detected=await analyzeSignedReceiptImage(file,items);
-          showReceiptOcrReview(items,card,detected);
-        }catch(ocrError){
-          console.warn("OCR de remito:",ocrError);
-          alert("La foto quedó archivada correctamente, pero no se pudo leer automáticamente. Podés editar el pedido de forma manual.");
-        }
+        await readReceiptForBatch(batchId,items,receipt,file);
       }catch(e){
         alert("No se pudo guardar la foto: "+e.message);
       }finally{
-        label.childNodes[0].textContent=original||" 📷 Cargar remito firmado ";
-        signedInput.value="";
+        label.childNodes[0].textContent=original||" 📷 Cargar foto y leer kilajes ";
+        signedInput.value=""; signedInput.disabled=false;
+        renderOrders();
       }
     });
 
     card.querySelector(".view-signed-btn").addEventListener("click",()=>showSignedReceipt(batchId,items));
+    card.querySelector(".read-signed-btn")?.addEventListener("click",async()=>{
+      if(!supabaseClient)return alert("Conectá Supabase para abrir la copia.");
+      if(receiptReadsInProgress.has(batchId))return;
+      try{
+        const receipt=await signedReceiptForBatch(batchId,true);
+        if(!receipt)return alert("Todavía no hay una foto archivada en este pedido.");
+        await readReceiptForBatch(batchId,items,receipt,null);
+      }catch(e){alert("No se pudo abrir la copia: "+e.message);}
+    });
 
     const check=card.querySelector(".delivery-checkbox");
     if(check){
@@ -4413,7 +4502,7 @@ function setOrderRemitoNumberNotes(notes,number){
 
 function remitoVisibleNotes(items){
   return [...new Set(items
-    .map(i=>String(i.notes||"")
+    .map(i=>removeReceiptReview(i.notes)
       .replace(/(?:^|\|)\s*ORIGEN:WHATSAPP_AUTO\s*(?=\||$)/g,"")
       .replace(/(?:^|\|)\s*REMITO_FISICO:[^|]*(?=\||$)/g,"")
       .replace(/^\s*\|\s*|\s*\|\s*$/g,"")
